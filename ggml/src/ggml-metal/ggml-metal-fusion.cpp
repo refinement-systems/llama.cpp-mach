@@ -1781,6 +1781,13 @@ bool ggml_metal_rel_attn_match(const ggml_cgraph * gf, int i, ggml_metal_fusion_
     int64_t C = std::min<int64_t>(n_kv, GGML_METAL_REL_ATTN_C);
     if (vcont) {
         C = std::min<int64_t>(n_kv, 64);
+    } else {
+        // Keep C >= D + 2 (130 for D = 128) and a multiple of 4 for half4/float4 V vectorization,
+        // while increasing threadgroup parallelism across medium/long KV depths.
+        const int64_t c_cand = std::max<int64_t>(256, GGML_PAD(D + 2, 32));
+        if (n_kv >= 2*c_cand) {
+            C = std::min<int64_t>(C, c_cand);
+        }
     }
     const int64_t n_c = (n_kv + C - 1)/C;
     if (n_c > 1 && (size_t) (n_c*H*(D + 2))*sizeof(float) > ggml_nbytes(part)) {
