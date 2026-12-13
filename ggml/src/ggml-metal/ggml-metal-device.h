@@ -107,6 +107,18 @@ int ggml_metal_rec_n_encoders(ggml_metal_rec_t rec);
 // encodes the recorded encoders [i0, i1) in cmd_buf as one encoder, a barrier where one recorded encoder ended
 void ggml_metal_rec_replay(ggml_metal_rec_t rec, ggml_metal_cmd_buf_t cmd_buf, int i0, int i1);
 
+// replays each recorded dispatch individually to measure per-dispatch GPUStartTime/GPUEndTime and writes JSON
+void ggml_metal_rec_profile_json(
+        ggml_metal_rec_t    rec,
+        ggml_metal_device_t dev,
+        int                 n_nodes,
+        uint64_t            uid,
+        const double *      span_ms_samples,
+        const double *      sum_ms_samples,
+        int                 n_samples,
+        int                 n_cbs,
+        const char *        json_path);
+
 // changes when a buffer is freed: recordings that bind buffers are valid only while it is the same
 uint64_t ggml_metal_buffer_generation(void);
 

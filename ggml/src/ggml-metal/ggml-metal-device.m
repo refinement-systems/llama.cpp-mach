@@ -792,8 +792,15 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
         }
 
         id<MTLDevice> device = ggml_metal_device_get_obj(lib->dev);
-        id<MTLComputePipelineState> obj = [device newComputePipelineStateWithFunction:mtl_function error:&error];
+        MTLComputePipelineDescriptor * pdesc = [MTLComputePipelineDescriptor new];
+        pdesc.computeFunction = mtl_function;
+        pdesc.label = [NSString stringWithUTF8String:name];
+        id<MTLComputePipelineState> obj = [device newComputePipelineStateWithDescriptor:pdesc
+                                                                                options:MTLPipelineOptionNone
+                                                                             reflection:nil
+                                                                                  error:&error];
 
+        [pdesc release];
         [mtl_function release];
 
         if (!obj) {
@@ -961,6 +968,208 @@ void ggml_metal_rec_replay(ggml_metal_rec_t rec, ggml_metal_cmd_buf_t cmd_buf_ra
     }
 
     [enc endEncoding];
+}
+
+void ggml_metal_rec_profile_json(
+        ggml_metal_rec_t    rec,
+        ggml_metal_device_t dev,
+        int                 n_nodes,
+        uint64_t            uid,
+        const double *      span_ms_samples,
+        const double *      sum_ms_samples,
+        int                 n_samples,
+        int                 n_cbs,
+        const char *        json_path) {
+    @autoreleasepool {
+        size_t n_dispatches = 0;
+        size_t n_barriers   = 0;
+        for (size_t i = 0; i < rec->n_cmds; ++i) {
+            if (rec->cmds[i].op == GGML_METAL_REC_DISPATCH) n_dispatches++;
+            if (rec->cmds[i].op == GGML_METAL_REC_BARRIER)  n_barriers++;
+        }
+
+        const char * passes_env = getenv("GGML_METAL_PROFILE_PASSES");
+        const int    n_passes   = passes_env ? MAX(1, atoi(passes_env)) : 3;
+        const bool   do_marg    = getenv("GGML_METAL_PROFILE_NO_MARGINAL") == NULL;
+        double * pass_us   = calloc(n_passes * (n_dispatches + 1), sizeof(double));
+        double * pass5_us  = calloc(n_passes * (n_dispatches + 1), sizeof(double));
+        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(dev);
+
+        enum { PROF_SLOTS = 64 };
+        for (int p = 0; p < n_passes; ++p) {
+            id<MTLComputePipelineState> cur_pipe = nil;
+            id<MTLBuffer> cur_buf[PROF_SLOTS]    = { nil };
+            size_t        cur_off[PROF_SLOTS]    = { 0 };
+            const void *  cur_bptr[PROF_SLOTS]   = { NULL };
+            size_t        cur_blen[PROF_SLOTS]   = { 0 };
+            size_t        cur_tgm[PROF_SLOTS]    = { 0 };
+
+            size_t d_idx = 0;
+            for (size_t i = 0; i < rec->n_cmds; ++i) {
+                const struct ggml_metal_rec_cmd * c = &rec->cmds[i];
+                switch (c->op) {
+                    case GGML_METAL_REC_END:
+                        cur_pipe = nil;
+                        memset(cur_buf,  0, sizeof(cur_buf));
+                        memset(cur_off,  0, sizeof(cur_off));
+                        memset(cur_bptr, 0, sizeof(cur_bptr));
+                        memset(cur_blen, 0, sizeof(cur_blen));
+                        memset(cur_tgm,  0, sizeof(cur_tgm));
+                        break;
+                    case GGML_METAL_REC_PIPELINE:
+                        cur_pipe = (__bridge id<MTLComputePipelineState>) c->obj;
+                        break;
+                    case GGML_METAL_REC_BYTES:
+                        if (c->idx >= 0 && c->idx < PROF_SLOTS) {
+                            cur_bptr[c->idx] = rec->bytes + c->a;
+                            cur_blen[c->idx] = c->n;
+                            cur_buf[c->idx]  = nil;
+                        }
+                        break;
+                    case GGML_METAL_REC_BUFFER:
+                        if (c->idx >= 0 && c->idx < PROF_SLOTS) {
+                            cur_buf[c->idx]  = (__bridge id<MTLBuffer>) c->obj;
+                            cur_off[c->idx]  = c->a;
+                            cur_bptr[c->idx] = NULL;
+                        }
+                        break;
+                    case GGML_METAL_REC_TG_MEM:
+                        if (c->idx >= 0 && c->idx < PROF_SLOTS) {
+                            cur_tgm[c->idx] = c->a;
+                        }
+                        break;
+                    case GGML_METAL_REC_BARRIER:
+                        break;
+                    case GGML_METAL_REC_DISPATCH: {
+                        const int max_rep_k = do_marg ? 5 : 1;
+                        for (int rep_k = 1; rep_k <= max_rep_k; rep_k += 4) {
+                            id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                            [enc setComputePipelineState:cur_pipe];
+                            for (int s = 0; s < PROF_SLOTS; ++s) {
+                                if (cur_buf[s] != nil) {
+                                    [enc setBuffer:cur_buf[s] offset:cur_off[s] atIndex:s];
+                                } else if (cur_bptr[s] != NULL) {
+                                    [enc setBytes:cur_bptr[s] length:cur_blen[s] atIndex:s];
+                                }
+                                if (cur_tgm[s] > 0) {
+                                    [enc setThreadgroupMemoryLength:cur_tgm[s] atIndex:s];
+                                }
+                            }
+                            for (int r = 0; r < rep_k; ++r) {
+                                if (r > 0) {
+                                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                }
+                                [enc dispatchThreadgroups:MTLSizeMake(c->g[0], c->g[1], c->g[2])
+                                    threadsPerThreadgroup:MTLSizeMake(c->g[3], c->g[4], c->g[5])];
+                            }
+                            [enc endEncoding];
+                            [cb commit];
+                            [cb waitUntilCompleted];
+                            const double dt_us = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e6;
+                            if (rep_k == 1) {
+                                pass_us[p * n_dispatches + d_idx] = dt_us > 0.0 ? dt_us : 0.0;
+                            } else {
+                                pass5_us[p * n_dispatches + d_idx] = dt_us > 0.0 ? dt_us : 0.0;
+                            }
+                        }
+                        d_idx++;
+                    } break;
+                }
+            }
+        }
+
+        FILE * fp = fopen(json_path, "w");
+        if (!fp) {
+            GGML_LOG_ERROR("%s: failed to open '%s' for writing\n", __func__, json_path);
+            free(pass_us);
+            free(pass5_us);
+            return;
+        }
+
+        fprintf(fp, "{\n");
+        fprintf(fp, "  \"graph_uid\": %llu,\n", (unsigned long long) uid);
+        fprintf(fp, "  \"n_nodes\": %d,\n", n_nodes);
+        fprintf(fp, "  \"n_encoders\": %d,\n", rec->n_encoders);
+        fprintf(fp, "  \"n_dispatches\": %zu,\n", n_dispatches);
+        fprintf(fp, "  \"n_barriers\": %zu,\n", n_barriers);
+        fprintf(fp, "  \"n_cmd_bufs_replay\": %d,\n", n_cbs);
+        fprintf(fp, "  \"overlapped_span_ms_samples\": [");
+        for (int s = 0; s < n_samples; ++s) {
+            fprintf(fp, "%s%.4f", s ? ", " : "", span_ms_samples[s]);
+        }
+        fprintf(fp, "],\n  \"overlapped_sum_ms_samples\": [");
+        for (int s = 0; s < n_samples; ++s) {
+            fprintf(fp, "%s%.4f", s ? ", " : "", sum_ms_samples[s]);
+        }
+        fprintf(fp, "],\n  \"dispatches\": [\n");
+
+        id<MTLComputePipelineState> cur_pipe = nil;
+        size_t cur_tgm[PROF_SLOTS] = { 0 };
+        int enc_idx = 0;
+        size_t d_idx = 0;
+        for (size_t i = 0; i < rec->n_cmds; ++i) {
+            const struct ggml_metal_rec_cmd * c = &rec->cmds[i];
+            if (c->op == GGML_METAL_REC_END) {
+                cur_pipe = nil;
+                memset(cur_tgm, 0, sizeof(cur_tgm));
+                enc_idx++;
+            } else if (c->op == GGML_METAL_REC_PIPELINE) {
+                cur_pipe = (__bridge id<MTLComputePipelineState>) c->obj;
+            } else if (c->op == GGML_METAL_REC_TG_MEM && c->idx >= 0 && c->idx < PROF_SLOTS) {
+                cur_tgm[c->idx] = c->a;
+            } else if (c->op == GGML_METAL_REC_DISPATCH) {
+                double med_us = pass_us[0 * n_dispatches + d_idx];
+                if (n_passes >= 3) {
+                    double a = pass_us[0 * n_dispatches + d_idx];
+                    double b = pass_us[1 * n_dispatches + d_idx];
+                    double d = pass_us[2 * n_dispatches + d_idx];
+                    if (a > b) { double t = a; a = b; b = t; }
+                    if (b > d) { double t = b; b = d; d = t; }
+                    if (a > b) { double t = a; a = b; b = t; }
+                    med_us = b;
+                }
+
+                double marg_us = med_us;
+                if (do_marg) {
+                    double med5_us = pass5_us[0 * n_dispatches + d_idx];
+                    if (n_passes >= 3) {
+                        double a5 = pass5_us[0 * n_dispatches + d_idx];
+                        double b5 = pass5_us[1 * n_dispatches + d_idx];
+                        double d5 = pass5_us[2 * n_dispatches + d_idx];
+                        if (a5 > b5) { double t = a5; a5 = b5; b5 = t; }
+                        if (b5 > d5) { double t = b5; b5 = d5; d5 = t; }
+                        if (a5 > b5) { double t = a5; a5 = b5; b5 = t; }
+                        med5_us = b5;
+                    }
+                    marg_us = med5_us > med_us ? (med5_us - med_us) * 0.25 : med_us * 0.2;
+                }
+
+                size_t total_tgm = 0;
+                for (int s = 0; s < PROF_SLOTS; ++s) total_tgm += cur_tgm[s];
+
+                const char * label = cur_pipe && [cur_pipe label] ? [[cur_pipe label] UTF8String] : "unknown";
+                const int th_max   = cur_pipe ? (int) [cur_pipe maxTotalThreadsPerThreadgroup] : 0;
+                const int simd_w   = cur_pipe ? (int) [cur_pipe threadExecutionWidth] : 0;
+                const int st_tgm   = cur_pipe ? (int) [cur_pipe staticThreadgroupMemoryLength] : 0;
+
+                fprintf(fp,
+                    "    {\"idx\": %zu, \"enc\": %d, \"pipeline\": \"%s\", \"th_max\": %d, \"simd_w\": %d, "
+                    "\"static_tg_mem\": %d, \"dyn_tg_mem\": %zu, \"grid\": [%d, %d, %d], \"tptg\": [%d, %d, %d], "
+                    "\"gpu_us\": %.3f, \"marginal_us\": %.3f}%s\n",
+                    d_idx, enc_idx, label, th_max, simd_w, st_tgm, total_tgm,
+                    c->g[0], c->g[1], c->g[2], c->g[3], c->g[4], c->g[5],
+                    med_us, marg_us, (d_idx + 1 < n_dispatches) ? "," : "");
+                d_idx++;
+            }
+        }
+
+        fprintf(fp, "  ]\n}\n");
+        fclose(fp);
+        free(pass_us);
+        free(pass5_us);
+        GGML_LOG_INFO("%s: wrote per-dispatch Metal GPU profile (%zu dispatches) to %s\n", __func__, n_dispatches, json_path);
+    }
 }
 
 struct ggml_metal_encoder {

@@ -637,6 +637,23 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             if (gr) {
                 gr->last_use = ++ctx->n_computes;
 
+                const char * prof_json = getenv("GGML_METAL_PROFILE_JSON");
+                const char * min_n_env = getenv("GGML_METAL_PROFILE_MIN_NODES");
+                const int    prof_min  = min_n_env ? atoi(min_n_env) : 1000;
+                static bool   s_prof_done    = false;
+                static uint64_t s_prof_uid   = 0;
+                static int    s_prof_samples = 0;
+                static double s_span_ms[5];
+                static double s_sum_ms[5];
+                const bool do_prof = (prof_json != NULL && prof_json[0] != '\0' && !s_prof_done && gf->n_nodes >= prof_min);
+                if (do_prof && s_prof_uid != gr->uid) {
+                    s_prof_uid     = gr->uid;
+                    s_prof_samples = 0;
+                }
+
+                id<MTLCommandBuffer> prof_cbs[64];
+                int n_prof_cbs = 0;
+
                 const int n_enc = ggml_metal_rec_n_encoders(gr->rec);
                 for (int e0 = 0, n = 1; e0 < n_enc; e0 += n, n *= 2) {
                     id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
@@ -650,6 +667,28 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                     [ctx->cmd_bufs_ext addObject:cmd_buf];
 
                     ctx->cmd_buf_last = cmd_buf;
+                    if (do_prof && n_prof_cbs < 64) {
+                        prof_cbs[n_prof_cbs++] = cmd_buf;
+                    }
+                }
+
+                if (do_prof && n_prof_cbs > 0) {
+                    [prof_cbs[n_prof_cbs - 1] waitUntilCompleted];
+                    const double t0 = [prof_cbs[0] GPUStartTime];
+                    const double t1 = [prof_cbs[n_prof_cbs - 1] GPUEndTime];
+                    double sum_cb = 0.0;
+                    for (int j = 0; j < n_prof_cbs; ++j) {
+                        sum_cb += ([prof_cbs[j] GPUEndTime] - [prof_cbs[j] GPUStartTime]) * 1000.0;
+                    }
+                    s_span_ms[s_prof_samples] = (t1 - t0) * 1000.0;
+                    s_sum_ms[s_prof_samples]  = sum_cb;
+                    s_prof_samples++;
+                    if (s_prof_samples == 5) {
+                        s_prof_done = true;
+                        ggml_metal_rec_profile_json(
+                            gr->rec, ctx->dev, gf->n_nodes, gr->uid,
+                            s_span_ms, s_sum_ms, 5, n_prof_cbs, prof_json);
+                    }
                 }
 
                 return GGML_STATUS_SUCCESS;
