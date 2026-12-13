@@ -7910,14 +7910,13 @@ struct ggml_metal_trellis_launch {
     int  n_units;
     int  rs;
     int  ks;
+    int  pm;
 };
 
 // threadgroup memory of kernel_trellis_mv: the table, the row partials of nbd bands of tpb threads and their chunk sums
 static size_t ggml_metal_trellis_mv_smem(int nbd, int tpb) {
     return GGML_PAD((256 + nbd*16*(tpb + 1) + nbd*16*std::max(1, tpb/16))*sizeof(float), 16);
 }
-
-static const int ggml_metal_trellis_paths[3] = { GGML_METAL_TRELLIS_PATH_HASH, GGML_METAL_TRELLIS_PATH_VHASH, GGML_METAL_TRELLIS_PATH_ANY };
 
 // the decode paths of the matrices of desc, every path when the host cannot read it
 static int ggml_metal_trellis_paths_used(const ggml_tensor * desc) {
@@ -7969,12 +7968,13 @@ static ggml_metal_trellis_launch ggml_metal_trellis_mm_launch(ggml_metal_op_t ct
     // one slot per unit: the tile kernel, a thread per tile of a band (up to 256) and bands per threadgroup until the
     // threads fill whole simdgroups; more: a simdgroup per strip of 16 rows, split over k until the grid has enough
     const bool mv = ns == 1 && !mapped;
+    const int  pm = mv ? ggml_metal_trellis_paths_used(desc) : 0;
     int rs = 1;
     int ks = 1;
     if (mv) {
         int max_th = 512;
-        for (int path : ggml_metal_trellis_paths) {
-            auto pipeline = ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mv", 0, 0, path);
+        if (pm) {
+            auto pipeline = ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mv", 0, 0, pm);
             max_th = std::min(max_th, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
         }
         ks = std::min(Nb, 256);
@@ -8033,7 +8033,7 @@ static ggml_metal_trellis_launch ggml_metal_trellis_mm_launch(ggml_metal_op_t ct
         /*.o_map   =*/ scr.o_map,
     };
 
-    return { args, scr, mapped, mv, n_units, rs, ks };
+    return { args, scr, mapped, mv, n_units, rs, ks, pm };
 }
 
 // the input rotation of a trellis matmul into its scratch; with a gate (ga, gb), the input is sigmoid(ga)*gb
@@ -8087,13 +8087,9 @@ static void ggml_metal_trellis_mm_main(ggml_metal_op_t ctx, const ggml_tensor * 
     };
 
     if (tl.mv) {
-        // a pipeline per decode path that a matrix of op takes: the units of the other paths return at once
-        const int pm = ggml_metal_trellis_paths_used(op->src[1]);
-        for (int path : ggml_metal_trellis_paths) {
-            if (!(pm & path)) {
-                continue;
-            }
-            encode(ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mv", 0, 0, path),
+        // single unified dispatch covering every decode path active in op's descriptor bitmask
+        if (tl.pm) {
+            encode(ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mv", 0, 0, tl.pm),
                     ggml_metal_trellis_mv_smem(tl.rs, tl.ks), tl.rs*tl.ks);
         }
     } else {
