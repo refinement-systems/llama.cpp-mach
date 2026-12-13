@@ -829,7 +829,8 @@ static int ggml_metal_op_rel_attn(ggml_metal_op_t ctx, int idx) {
 
     const ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(ra.dst);
     {
-        auto pipeline = ggml_metal_library_get_pipeline_trellis(lib, "kernel_rel_attn", -1, 0, 0);
+        const int ra_flags = (args.rb ? 1 : 0) | (args.v_rows ? 2 : 0) | (args.sr ? 4 : 0) | (args.n_c == 1 ? 8 : 0);
+        auto pipeline = ggml_metal_library_get_pipeline_trellis(lib, "kernel_rel_attn", args.R, args.D/32, ra_flags);
         const int nsg = 8;
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -852,7 +853,7 @@ static int ggml_metal_op_rel_attn(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, ra.sv ? ggml_metal_get_buffer_id(ra.sv->src[1]) : bid_dst, 17);
         ggml_metal_encoder_set_buffer  (enc, ra.sk ? ggml_metal_get_buffer_id(ra.sk) : bid_dst, 18);
         ggml_metal_encoder_set_buffer  (enc, ra.sv ? ggml_metal_get_buffer_id(ra.sv) : bid_dst, 19);
-        ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD((args.R*args.C + nsg*args.R*(1 + (ra.vcont ? D : 0)))*sizeof(float), 16), 0);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD((args.R*args.C + nsg*args.R*(2 + (ra.vcont ? D : 0)))*sizeof(float), 16), 0);
         ggml_metal_encoder_dispatch_threadgroups(enc, ra.n_c, H_kv, 1, 32*nsg, 1, 1);
     }
     if (ra.n_c > 1) {
