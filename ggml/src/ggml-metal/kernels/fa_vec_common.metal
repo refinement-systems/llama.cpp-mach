@@ -12,8 +12,9 @@ constant int32_t FC_flash_attn_ext_vec_ns10 [[function_constant(FC_FLASH_ATTN_EX
 constant int32_t FC_flash_attn_ext_vec_ns20 [[function_constant(FC_FLASH_ATTN_EXT_VEC + 21)]];
 constant int32_t FC_flash_attn_ext_vec_nsg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 22)]];
 constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 23)]];
-constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
-constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
+constant bool    FC_flash_attn_ext_vec_has_sparse   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
+constant bool    FC_flash_attn_ext_vec_has_rows     [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
+constant bool    FC_flash_attn_ext_vec_has_rel_bias [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
 
 template<typename T, typename block_q, void (*deq_t4)(device const block_q *, short, thread T &)>
 struct fa_vec_dequant {
@@ -60,6 +61,8 @@ kernel void kernel_flash_attn_ext_vec(
         device const char * pad,
         device       char * dst,
         device const char * idx,
+        device const char * rbias,
+        device const char * rbias_idxs,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
@@ -238,6 +241,7 @@ kernel void kernel_flash_attn_ext_vec(
             }
 
             // the last partial chunk uses the pad buffer as source
+            const int ic_col = ic;
             const bool use_pad = FC_flash_attn_ext_vec_has_kvpad && ic + C > args.ne11;
 
             if (use_pad) {
@@ -433,7 +437,8 @@ kernel void kernel_flash_attn_ext_vec(
                 FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                     if (FC_flash_attn_ext_vec_has_mask &&
                        !FC_flash_attn_ext_vec_has_scap &&
-                       !FC_flash_attn_ext_vec_has_bias) {
+                       !FC_flash_attn_ext_vec_has_bias &&
+                       !FC_flash_attn_ext_vec_has_rel_bias) {
                         ss[qq*C + NE*tx + ty] = fma(mqk[qq][tx], args.scale, (qk_t) sm[qq*C + NE*tx + ty]);
                     } else {
                         mqk[qq][tx] *= args.scale;
@@ -442,10 +447,24 @@ kernel void kernel_flash_attn_ext_vec(
                             mqk[qq][tx] = args.logit_softcap*precise::tanh(mqk[qq][tx]);
                         }
 
+                        qk_t mv = (qk_t) sm[qq*C + NE*tx + ty];
+                        if (FC_flash_attn_ext_vec_has_rel_bias) {
+                            const int iq1_q = iq1*Q + qq;
+                            if (iq1_q < args.ne01) {
+                                const int col = FC_flash_attn_ext_vec_has_sparse ? spidx[NE*tx + ty] : (ic_col + NE*tx + ty);
+                                if (col >= 0 && col < args.ne30) {
+                                    const int q_tok = (int) iq3*args.ne01 + iq1_q;
+                                    device const float   * rb_row = (device const float   *) (rbias      + (uint64_t) q_tok*args.nb62 + (uint64_t) iq2*args.nb61);
+                                    device const int32_t * rb_idx = (device const int32_t *) (rbias_idxs + (uint64_t) q_tok*args.nb71);
+                                    mv += (qk_t) rb_row[rb_idx[col]];
+                                }
+                            }
+                        }
+
                         if (FC_flash_attn_ext_vec_has_bias) {
-                            mqk[qq][tx] += (qk_t) sm[qq*C + NE*tx + ty]*slope;
+                            mqk[qq][tx] += mv*slope;
                         } else {
-                            mqk[qq][tx] += (qk_t) sm[qq*C + NE*tx + ty];
+                            mqk[qq][tx] += mv;
                         }
 
                         ss[qq*C + NE*tx + ty] = mqk[qq][tx];
