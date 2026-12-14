@@ -1583,6 +1583,11 @@ kernel void kernel_depth_mix_norm(
 
 // one-token attention of the R query heads of kv head g over the cells c*C .. c*C + C, the bias of a cell taken from a
 // table at its relative position or, with rb, computed as w[pos]*rr - rs (0 - rs past the n_pw rows of w); one chunk
+typedef struct {
+    half   d;
+    int8_t qs[32];
+} trellis_q8_0;
+
 // writes the output, more write partial sums for kernel_rel_attn_merge
 kernel void kernel_rel_attn(
         constant ggml_metal_kargs_rel_attn & args,
@@ -1618,10 +1623,12 @@ kernel void kernel_rel_attn(
     const int    R       = FC_trellis_ns;
     const int    DL      = FC_trellis_epi;
     const int    D       = DL*32;
-    const bool   has_rb  = (FC_trellis_paths & 1) != 0;
-    const bool   v_rows  = (FC_trellis_paths & 2) != 0;
-    const bool   has_sr  = (FC_trellis_paths & 4) != 0;
-    const bool   one     = (FC_trellis_paths & 8) != 0;
+    const bool   has_rb   = (FC_trellis_paths &  1) != 0;
+    const bool   v_rows   = (FC_trellis_paths &  2) != 0;
+    const bool   has_sr   = (FC_trellis_paths &  4) != 0;
+    const bool   one      = (FC_trellis_paths &  8) != 0;
+    const bool   mask_f16 = (FC_trellis_paths & 16) != 0;
+    const bool   kv_q8_0  = (FC_trellis_paths & 32) != 0;
     const int    C       = args.C;
     const int    j0      = c*C;
     const int    n       = min(C, args.n_kv - j0);
@@ -1636,17 +1643,45 @@ kernel void kernel_rel_attn(
     if (has_sr) {
         const int64_t pk = kidx[0];
         if (c == min((int) (pk/C), args.n_c - 1)) {
-            device half * kd = (device half *) (kc + pk*args.nb_k1) + g*D;
-            for (int e = tid; e < D; e += nth) {
-                kd[e] = (half) kcur[g*D + e];
+            if (kv_q8_0) {
+                device trellis_q8_0 * kd = (device trellis_q8_0 *) (kc + pk*args.nb_k1) + g*(D/32);
+                for (int ib = sg; ib < D/32; ib += nsg) {
+                    const float v0   = kcur[g*D + ib*32 + lane];
+                    const float amax = simd_max(fabs(v0));
+                    const float d    = amax/127.0f;
+                    const float id   = d ? 1.0f/d : 0.0f;
+                    if (lane == 0) {
+                        kd[ib].d = (half) d;
+                    }
+                    kd[ib].qs[lane] = (int8_t) round(v0*id);
+                }
+            } else {
+                device half * kd = (device half *) (kc + pk*args.nb_k1) + g*D;
+                for (int e = tid; e < D; e += nth) {
+                    kd[e] = (half) kcur[g*D + e];
+                }
             }
         }
         if (v_rows) {
             const int64_t pv = vidx[0];
             if (c == min((int) (pv/C), args.n_c - 1)) {
-                device half * vd = (device half *) (vc + pv*args.sv_nb1) + g*D;
-                for (int e = tid; e < D; e += nth) {
-                    vd[e] = (half) vcur[g*D + e];
+                if (kv_q8_0) {
+                    device trellis_q8_0 * vd = (device trellis_q8_0 *) (vc + pv*args.sv_nb1) + g*(D/32);
+                    for (int ib = sg; ib < D/32; ib += nsg) {
+                        const float v0   = vcur[g*D + ib*32 + lane];
+                        const float amax = simd_max(fabs(v0));
+                        const float d    = amax/127.0f;
+                        const float id   = d ? 1.0f/d : 0.0f;
+                        if (lane == 0) {
+                            vd[ib].d = (half) d;
+                        }
+                        vd[ib].qs[lane] = (int8_t) round(v0*id);
+                    }
+                } else {
+                    device half * vd = (device half *) (vc + pv*args.sv_nb1) + g*D;
+                    for (int e = tid; e < D; e += nth) {
+                        vd[e] = (half) vcur[g*D + e];
+                    }
                 }
             }
         } else {
@@ -1699,16 +1734,35 @@ kernel void kernel_rel_attn(
         const int p = pos[j];
         float s[GGML_METAL_REL_ATTN_MAX_R] = { 0.0f };
         if (DL == 4) {
-            const float4 kv = float4(*((device const half4 *) (k + j*args.nb_k1 + g*args.nb_k2) + lane));
+            float4 kv;
+            if (kv_q8_0) {
+                device const trellis_q8_0 * kb = (device const trellis_q8_0 *) (k + j*args.nb_k1 + g*args.nb_k2) + (lane >> 3);
+                const float kd = (float) kb->d;
+                const int   iq = (lane & 7) << 2;
+                kv = kd*float4((float) kb->qs[iq + 0], (float) kb->qs[iq + 1], (float) kb->qs[iq + 2], (float) kb->qs[iq + 3]);
+            } else {
+                kv = float4(*((device const half4 *) (k + j*args.nb_k1 + g*args.nb_k2) + lane));
+            }
             FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
                 s[h] = dot(kv, qr4[h]);
             }
         } else {
-            device const half * kr = (device const half *) (k + j*args.nb_k1 + g*args.nb_k2) + lane*DL;
-            FOR_UNROLL (int e = 0; e < 8; ++e) if (e < DL) {
-                const float kv = kr[e];
-                FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
-                    s[h] += kv*qr[h][e];
+            if (kv_q8_0) {
+                device const trellis_q8_0 * kb = (device const trellis_q8_0 *) (k + j*args.nb_k1 + g*args.nb_k2);
+                FOR_UNROLL (int e = 0; e < 8; ++e) if (e < DL) {
+                    const int idx = lane*DL + e;
+                    const float kv = (float) kb[idx >> 5].d*(float) kb[idx >> 5].qs[idx & 31];
+                    FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+                        s[h] += kv*qr[h][e];
+                    }
+                }
+            } else {
+                device const half * kr = (device const half *) (k + j*args.nb_k1 + g*args.nb_k2) + lane*DL;
+                FOR_UNROLL (int e = 0; e < 8; ++e) if (e < DL) {
+                    const float kv = kr[e];
+                    FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+                        s[h] += kv*qr[h][e];
+                    }
                 }
             }
         }
@@ -1723,7 +1777,7 @@ kernel void kernel_rel_attn(
             s[h] = simd_sum(s[h]);
         }
         if (lane == 0) {
-            const float m = mask[j];
+            const float m = mask_f16 ? (float) ((device const half *) mask)[j] : mask[j];
             FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
                 const float b = has_rb ? t[h] - rs_r[h] : *((device const float *) (tab + (g*R + h)*args.nb_t0 + p*args.nb_t1));
                 sc[h*C + jj] = s[h]*args.scale + (b + m);
@@ -1784,7 +1838,15 @@ kernel void kernel_rel_attn(
         if (DL == 4) {
             float4 o4[GGML_METAL_REL_ATTN_MAX_R] = { float4(0.0f) };
             for (int jj = sg; jj < n; jj += nsg) {
-                const float4 vv = float4(*((device const half4 *) (v + (j0 + jj)*args.nb_v0 + g*args.nb_v2) + lane));
+                float4 vv;
+                if (kv_q8_0) {
+                    device const trellis_q8_0 * vb = (device const trellis_q8_0 *) (v + (j0 + jj)*args.nb_v0 + g*args.nb_v2) + (lane >> 3);
+                    const float vd = (float) vb->d;
+                    const int   iq = (lane & 7) << 2;
+                    vv = vd*float4((float) vb->qs[iq + 0], (float) vb->qs[iq + 1], (float) vb->qs[iq + 2], (float) vb->qs[iq + 3]);
+                } else {
+                    vv = float4(*((device const half4 *) (v + (j0 + jj)*args.nb_v0 + g*args.nb_v2) + lane));
+                }
                 FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
                     o4[h] += sc[h*C + jj]*vv;
                 }
@@ -1799,11 +1861,22 @@ kernel void kernel_rel_attn(
             }
         } else {
             for (int jj = sg; jj < n; jj += nsg) {
-                device const half * vr = (device const half *) (v + (j0 + jj)*args.nb_v0 + g*args.nb_v2) + lane*DL;
-                FOR_UNROLL (int e = 0; e < 8; ++e) if (e < DL) {
-                    const float vv = vr[e];
-                    FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
-                        o[h][e] += sc[h*C + jj]*vv;
+                if (kv_q8_0) {
+                    device const trellis_q8_0 * vb = (device const trellis_q8_0 *) (v + (j0 + jj)*args.nb_v0 + g*args.nb_v2);
+                    FOR_UNROLL (int e = 0; e < 8; ++e) if (e < DL) {
+                        const int idx = lane*DL + e;
+                        const float vv = (float) vb[idx >> 5].d*(float) vb[idx >> 5].qs[idx & 31];
+                        FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+                            o[h][e] += sc[h*C + jj]*vv;
+                        }
+                    }
+                } else {
+                    device const half * vr = (device const half *) (v + (j0 + jj)*args.nb_v0 + g*args.nb_v2) + lane*DL;
+                    FOR_UNROLL (int e = 0; e < 8; ++e) if (e < DL) {
+                        const float vv = vr[e];
+                        FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+                            o[h][e] += sc[h*C + jj]*vv;
+                        }
                     }
                 }
             }

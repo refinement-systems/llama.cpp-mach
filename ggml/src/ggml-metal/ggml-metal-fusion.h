@@ -204,6 +204,9 @@ typedef struct ggml_metal_rel_attn {
     int   C;
     int   n_c;
     float scale;
+    bool  is_fa;    // matched FLASH_ATTN_EXT (ne01 == 1) directly
+    bool  mask_f16; // mask is F16 instead of F32
+    bool  kv_q8_0;  // K and V are Q8_0 instead of F16
 } ggml_metal_rel_attn;
 
 bool ggml_metal_rel_attn_match(const struct ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode, ggml_metal_rel_attn * ra);
