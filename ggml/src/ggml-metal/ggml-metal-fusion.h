@@ -214,6 +214,16 @@ bool ggml_metal_rel_attn_match(const struct ggml_cgraph * gf, int i, ggml_metal_
 // PAD -> MUL_MAT -> SUB at raw node i, a bias table read only by a ggml_metal_rel_attn that computes it itself: nothing to run
 bool ggml_metal_rel_bias_match(const struct ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode);
 
+// standalone PAD -> MUL_MAT -> SUB at raw node i (prefill / verify): fused kernel_rel_bias
+typedef struct ggml_metal_rel_bias {
+    const struct ggml_tensor * w;
+    const struct ggml_tensor * r;
+    const struct ggml_tensor * s;
+    const struct ggml_tensor * dst;
+} ggml_metal_rel_bias;
+
+bool ggml_metal_rel_bias_standalone_match(const struct ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode, ggml_metal_rel_bias * rb);
+
 // SIGMOID(a) at raw node i -> MUL(sigmoid, b) -> a dense one-token trellis matmul of the product, views between: the matmul
 // computes sigmoid(a)*b in its input phase and the two nodes run nothing; returns the raw index of the matmul, -1 if none
 int ggml_metal_trellis_gate_in_at(const struct ggml_cgraph * gf, int i, const struct ggml_tensor ** a, const struct ggml_tensor ** b);

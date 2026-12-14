@@ -2080,6 +2080,47 @@ bool ggml_metal_rel_bias_match(const ggml_cgraph * gf, int i, ggml_metal_fusion_
     return false;
 }
 
+bool ggml_metal_rel_bias_standalone_match(const ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode, ggml_metal_rel_bias * rb) {
+    if (i + 3 > gf->n_nodes || gf->nodes[i]->op != GGML_OP_PAD || gf->nodes[i + 1]->op != GGML_OP_MUL_MAT ||
+        gf->nodes[i + 1]->src[0] != gf->nodes[i] || gf->nodes[i + 2]->op != GGML_OP_SUB || gf->nodes[i + 2]->src[0] != gf->nodes[i + 1]) {
+        return false;
+    }
+    const ggml_tensor * pd  = gf->nodes[i];
+    const ggml_tensor * bm  = gf->nodes[i + 1];
+    const ggml_tensor * sub = gf->nodes[i + 2];
+    const ggml_tensor * w   = pd->src[0];
+    const ggml_tensor * r   = bm->src[1];
+    const ggml_tensor * s   = sub->src[1];
+    if (!w || !r || !s) {
+        return false;
+    }
+    bool pad_ok = ggml_get_op_params_i32(pd, 3) >= 0 && ggml_get_op_params_i32(pd, 8) == 0;
+    for (int p = 0; p < 8; ++p) {
+        pad_ok = pad_ok && (p == 3 || ggml_get_op_params_i32(pd, p) == 0);
+    }
+    const int64_t ncols = ggml_nrows(sub);
+    if (!pad_ok || w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || w->ne[0] <= 0 || w->ne[0] > 16 || w->ne[2] != 1 || w->ne[3] != 1 ||
+        pd->type != GGML_TYPE_F32 || pd->ne[0] != w->ne[0] || pd->ne[1] < w->ne[1] ||
+        r->type != GGML_TYPE_F32 || !ggml_is_contiguous(r) || r->ne[0] != w->ne[0] || ggml_nrows(r) != ncols ||
+        ggml_get_src_scale(bm, 0) || ggml_get_src_scale(bm, 1) || bm->type != GGML_TYPE_F32 || !ggml_is_contiguous(bm) || bm->ne[0] != pd->ne[1] ||
+        sub->type != GGML_TYPE_F32 || !ggml_are_same_shape(sub, bm) || !ggml_is_contiguous(sub) ||
+        s->type != GGML_TYPE_F32 || !ggml_is_contiguous(s) || s->ne[0] != 1 || ggml_nelements(s) != ncols ||
+        ggml_metal_fusion_use_count(gf, pd) != 1 || ggml_metal_fusion_use_count(gf, bm) != 1 ||
+        ((pd->flags | bm->flags) & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (ggml_metal_fusion_overlap(sub, w) || ggml_metal_fusion_overlap(sub, r) || ggml_metal_fusion_overlap(sub, s)) {
+            return false;
+        }
+    }
+    rb->w   = w;
+    rb->r   = r;
+    rb->s   = s;
+    rb->dst = sub;
+    return true;
+}
+
 // a dense one-token trellis matmul: the tile kernel, its input rotated into its scratch first
 static bool ggml_metal_trellis_pre_ok(const ggml_tensor * t) {
     return t->op == GGML_OP_TRELLIS_MM && t->src[7] == nullptr && t->ne[1] == 1 && t->ne[2] == 1 &&
@@ -2224,7 +2265,8 @@ static int ggml_metal_fusion_custom(const ggml_cgraph * gf, int i, ggml_metal_fu
             } break;
         case GGML_OP_PAD:
             {
-                if (ggml_metal_rel_bias_match(gf, i, mode)) {
+                ggml_metal_rel_bias rb;
+                if (ggml_metal_rel_bias_match(gf, i, mode) || ggml_metal_rel_bias_standalone_match(gf, i, mode, &rb)) {
                     *id = GGML_METAL_FUSION_REL_BIAS;
                     return 3;
                 }

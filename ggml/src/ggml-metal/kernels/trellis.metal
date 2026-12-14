@@ -2252,3 +2252,85 @@ kernel void kernel_rel_attn_merge(
         dst[hh*D + d] = o/l;
     }
 }
+
+// standalone PAD + MUL_MAT + SUB relative-position bias table materialization (K <= 16)
+kernel void kernel_rel_bias(
+        constant ggml_metal_kargs_rel_bias & args,
+        device const float * w,
+        device const float * r,
+        device const float * s,
+        device       float * dst,
+        uint3   tgpig [[threadgroup_position_in_grid]],
+        uint3   ntgpig[[threadgroups_per_grid]],
+        ushort  tid   [[thread_index_in_threadgroup]],
+        ushort3 ntg3  [[threads_per_threadgroup]]) {
+    constexpr int MAX_K = 16;
+    constexpr int COLS  = 16;
+    threadgroup float r_tile[COLS][MAX_K];
+    threadgroup float s_tile[COLS];
+
+    const int     K       = FC_trellis_ns ? FC_trellis_ns : args.K;
+    const int     nrows_w = args.nrows_w;
+    const int     nrows   = args.nrows;
+    const int64_t ncols   = args.ncols;
+    const int     j       = tgpig.x*ntg3.x + tid;
+
+    float wj[MAX_K];
+    if (FC_trellis_ns == 16) {
+        if (j < nrows_w) {
+            device const float4 * w4 = (device const float4 *) (w + (int64_t) j*16);
+            const float4 v0 = w4[0], v1 = w4[1], v2 = w4[2], v3 = w4[3];
+            wj[ 0] = v0.x; wj[ 1] = v0.y; wj[ 2] = v0.z; wj[ 3] = v0.w;
+            wj[ 4] = v1.x; wj[ 5] = v1.y; wj[ 6] = v1.z; wj[ 7] = v1.w;
+            wj[ 8] = v2.x; wj[ 9] = v2.y; wj[10] = v2.z; wj[11] = v2.w;
+            wj[12] = v3.x; wj[13] = v3.y; wj[14] = v3.z; wj[15] = v3.w;
+        } else {
+            FOR_UNROLL (int k = 0; k < 16; ++k) {
+                wj[k] = 0.0f;
+            }
+        }
+    } else {
+        FOR_UNROLL (int k = 0; k < MAX_K; ++k) {
+            wj[k] = (k < K && j < nrows_w) ? w[(int64_t) j*K + k] : 0.0f;
+        }
+    }
+
+    const float4 w0 = float4(wj[ 0], wj[ 1], wj[ 2], wj[ 3]);
+    const float4 w1 = float4(wj[ 4], wj[ 5], wj[ 6], wj[ 7]);
+    const float4 w2 = float4(wj[ 8], wj[ 9], wj[10], wj[11]);
+    const float4 w3 = float4(wj[12], wj[13], wj[14], wj[15]);
+
+    for (int64_t c0 = (int64_t) tgpig.y*COLS; c0 < ncols; c0 += (int64_t) ntgpig.y*COLS) {
+        const int nc = (int) min((int64_t) COLS, ncols - c0);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int t = tid; t < nc*K; t += ntg3.x) {
+            r_tile[t/K][t%K] = r[c0*K + t];
+        }
+        if (tid < nc) {
+            s_tile[tid] = s[c0 + tid];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (j >= nrows) {
+            continue;
+        }
+        if (FC_trellis_ns == 16) {
+            for (int c = 0; c < nc; ++c) {
+                threadgroup const float4 * r4 = (threadgroup const float4 *) r_tile[c];
+                const float acc = dot(w0, r4[0]) + dot(w1, r4[1]) + dot(w2, r4[2]) + dot(w3, r4[3]);
+                dst[(c0 + c)*nrows + j] = acc - s_tile[c];
+            }
+        } else {
+            for (int c = 0; c < nc; ++c) {
+                float acc = 0.0f;
+                FOR_UNROLL (int k = 0; k < MAX_K; ++k) {
+                    if (k < K) {
+                        acc += wj[k]*r_tile[c][k];
+                    }
+                }
+                dst[(c0 + c)*nrows + j] = acc - s_tile[c];
+            }
+        }
+    }
+}
