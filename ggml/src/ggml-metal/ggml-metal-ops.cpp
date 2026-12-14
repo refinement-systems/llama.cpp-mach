@@ -8278,7 +8278,8 @@ int ggml_metal_op_trellis_mm(ggml_metal_op_t ctx, int idx) {
         const bool situ = epi.flags & GGML_METAL_TRELLIS_EPI_SITU;
         const bool comb = epi.flags & GGML_METAL_TRELLIS_EPI_COMB;
         const int  nb   = situ ? n_part : comb ? n_used : 1;
-        const int  nth  = std::min(nb*256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+        const int  want = comb ? 512 : 256;
+        const int  nth  = std::min(want, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
         ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD(nb*args.blk_out*sizeof(float), 16), 0);
         ggml_metal_encoder_dispatch_threadgroups(enc, (m + args.blk_out - 1)/args.blk_out, situ ? n_slot : comb ? 1 : n_slot*n_part, 1, nth, 1, 1);
     }
