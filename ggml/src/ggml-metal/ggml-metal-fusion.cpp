@@ -1778,13 +1778,13 @@ bool ggml_metal_rel_attn_match(const ggml_cgraph * gf, int i, ggml_metal_fusion_
     // a threadgroup per kv head and chunk of C cells, the partial sums of more chunks in the memory of vcont, else of the
     // scores; with vcont chunks of 64 cells
     const ggml_tensor * part = vcont ? vcont : kq;
-    int64_t C = std::min<int64_t>(n_kv, GGML_METAL_REL_ATTN_C);
+    int64_t C = std::min<int64_t>(n_kv, std::max<int64_t>(GGML_METAL_REL_ATTN_C, 2*(D + 2)));
     if (vcont) {
         C = std::min<int64_t>(n_kv, 64);
     } else {
-        // Keep C >= D + 2 (130 for D = 128) and a multiple of 4 for half4/float4 V vectorization,
-        // while increasing threadgroup parallelism across medium/long KV depths.
-        const int64_t c_cand = std::max<int64_t>(256, GGML_PAD(D + 2, 32));
+        // Keep C >= ceil((3*(D + 2))/2) and a multiple of 32 for half4/float4 V vectorization,
+        // so n_c * H * (D + 2) * sizeof(float) <= ggml_nbytes(part) holds across all D <= 256.
+        const int64_t c_cand = std::max<int64_t>(256, GGML_PAD((3*(D + 2) + 1)/2, 32));
         if (n_kv >= 2*c_cand) {
             C = std::min<int64_t>(C, c_cand);
         }

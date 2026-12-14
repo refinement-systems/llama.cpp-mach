@@ -12922,7 +12922,7 @@ struct test_trellis_mm : public test_case {
     ggml_tensor * ids_in = nullptr;  // the ids to use instead of new ones (test_trellis_moe_chain)
     ggml_tensor * ids_of = nullptr;  // the ids of the op the last build_graph made
 
-    // kind, bits per state
+    // kind, bits per state (0..13 cycled by cfg == -1; 14..16 cover PATH_ANY VHASH bits=1,11 and HASH bits=5)
     static std::vector<std::pair<int, int>> cfgs() {
         return {
             { GGML_TRELLIS_KIND_HASH,  1 }, { GGML_TRELLIS_KIND_HASH,  2 }, { GGML_TRELLIS_KIND_HASH,  3 },
@@ -12930,6 +12930,7 @@ struct test_trellis_mm : public test_case {
             { GGML_TRELLIS_KIND_VHASH, 8 }, { GGML_TRELLIS_KIND_VHASH, 10 }, { GGML_TRELLIS_KIND_NVFP4, 4 },
             { GGML_TRELLIS_KIND_VHASH, 4 }, { GGML_TRELLIS_KIND_VHASH, 7 }, { GGML_TRELLIS_KIND_VHASH, 9 },
             { GGML_TRELLIS_KIND_VHASH, 3 }, { GGML_TRELLIS_KIND_VHASH, 5 },
+            { GGML_TRELLIS_KIND_VHASH, 1 }, { GGML_TRELLIS_KIND_VHASH, 11 }, { GGML_TRELLIS_KIND_HASH,  5 },
         };
     }
 
@@ -12942,7 +12943,7 @@ struct test_trellis_mm : public test_case {
 
     std::pair<int, int> cfg_of(int64_t im) const {
         const auto c = cfgs();
-        return cfg < 0 ? c[im % c.size()] : c[cfg];
+        return cfg < 0 ? c[im % 14] : c[cfg];
     }
 
     int64_t words_of(int64_t im) const {
@@ -13063,10 +13064,10 @@ struct test_trellis_mm : public test_case {
                     d[0] = kind;
                     d[1] = bits;
                     d[2] = (int32_t) off;
-                    d[3] = kind == GGML_TRELLIS_KIND_HASH ? (int32_t) (127*(bits - 1)) :
+                    d[3] = kind == GGML_TRELLIS_KIND_HASH ? (int32_t) (127*((bits - 1) % 4)) :
                            kind == GGML_TRELLIS_KIND_VHASH ? (int32_t) (4*127) : 0;
-                    d[4] = kind == GGML_TRELLIS_KIND_HASH ? ab[bits - 1][0] : kind == GGML_TRELLIS_KIND_VHASH ? (int32_t) 0x9E3779B1u : 0;
-                    d[5] = kind == GGML_TRELLIS_KIND_HASH ? ab[bits - 1][1] : kind == GGML_TRELLIS_KIND_VHASH ? (int32_t) 0x85EBCA6Bu : 0;
+                    d[4] = kind == GGML_TRELLIS_KIND_HASH ? ab[(bits - 1) % 4][0] : kind == GGML_TRELLIS_KIND_VHASH ? (int32_t) 0x9E3779B1u : 0;
+                    d[5] = kind == GGML_TRELLIS_KIND_HASH ? ab[(bits - 1) % 4][1] : kind == GGML_TRELLIS_KIND_VHASH ? (int32_t) 0x85EBCA6Bu : 0;
                     d[6] = colg ? 1 : 0;
                     off += words_of(im);
                 }
@@ -14464,6 +14465,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rel_attn(128, 24, 8, 256, 1025, 16, true, false, true)); // V cached like K
     test_cases.emplace_back(new test_rel_attn(128, 24, 8, 1300, 1025, 16, true, true, true));
     test_cases.emplace_back(new test_rel_attn(64, 8, 2, 100, 40, 7, false, false, true));
+    test_cases.emplace_back(new test_rel_attn(192, 8, 2, 513, 1025, 16, true, false, false)); // D > 160 chunk boundary (n_c=2/3)
+    test_cases.emplace_back(new test_rel_attn(192, 8, 2, 641, 1025, 16, true, false, false));
+    test_cases.emplace_back(new test_rel_attn(256, 8, 2, 513, 1025, 16, true, false, false));
+    test_cases.emplace_back(new test_rel_attn(256, 8, 2, 833, 1025, 16, true, false, false));
     test_cases.emplace_back(new test_rel_bias(4, 7, 4, 63, 8201));     // several column tiles per block and a partial last tile
     test_cases.emplace_back(new test_rel_bias(5, 37, 1, 6, 11));       // K < 16 and a partial last column tile
     test_cases.emplace_back(new test_rel_bias(17, 50, 1, 6, 3));       // K > 16 takes the unfused path, the case checks only the result
@@ -14786,6 +14791,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // dense with the slots along dim 1 (the shape the graph passes: one row of x per token)
     test_cases.emplace_back(new test_trellis_mm(96, 192, 1, 0, 5, 2, false, 192, 96));
     test_cases.emplace_back(new test_trellis_mm(80, 96, 1, 0, 20, 1, false, 96, 16, -1, 0, false, true));
+    // PATH_ANY rates outside specialized HASH 1..4 and VHASH 2..10 (both mv n_tokens=1 and mm n_tokens=4)
+    for (int cfg : { 14, 15, 16 }) {
+        test_cases.emplace_back(new test_trellis_mm(64, 96, 1, 0, 1, 1, true, 96, 64, cfg));
+        test_cases.emplace_back(new test_trellis_mm(64, 96, 1, 0, 1, 4, true, 96, 64, cfg));
+    }
     test_cases.emplace_back(new test_trellis_get_rows());
     test_cases.emplace_back(new test_trellis_get_rows(2304, 256, 37, 1));
     test_cases.emplace_back(new test_trellis_get_rows(1024, 128, 9, 17));
