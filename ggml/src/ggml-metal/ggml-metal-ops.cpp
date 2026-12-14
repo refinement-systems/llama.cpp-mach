@@ -283,13 +283,42 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     }
 
     // a bias table that the attention after it computes itself: nothing runs and nothing is read or written
-    if (node->op == GGML_OP_PAD && ctx->use_fusion() && ggml_metal_rel_bias_match(ctx->graph(), ctx->node_raw(idx), GGML_METAL_FUSION_FULL)) {
-        int n = 1;
-        while (idx + n < ctx->n_nodes() && ctx->node_raw(idx + n) < ctx->node_raw(idx) + 3) {
-            n++;
+    if (node->op == GGML_OP_PAD && ctx->use_fusion()) {
+        if (ggml_metal_rel_bias_match(ctx->graph(), ctx->node_raw(idx), GGML_METAL_FUSION_FULL)) {
+            int n = 1;
+            while (idx + n < ctx->n_nodes() && ctx->node_raw(idx + n) < ctx->node_raw(idx) + 3) {
+                n++;
+            }
+            ctx->count_fusions(GGML_METAL_FUSION_REL_BIAS);
+            return n;
         }
-        ctx->count_fusions(GGML_METAL_FUSION_REL_BIAS);
-        return n;
+        ggml_metal_rel_bias rb;
+        if (ggml_metal_rel_bias_standalone_match(ctx->graph(), ctx->node_raw(idx), GGML_METAL_FUSION_FULL, &rb)) {
+            int n = 1;
+            while (idx + n < ctx->n_nodes() && ctx->node_raw(idx + n) < ctx->node_raw(idx) + 3) {
+                n++;
+            }
+            ctx->count_fusions(GGML_METAL_FUSION_REL_BIAS);
+            ggml_metal_op_concurrency_fused(ctx, { rb.w, rb.r, rb.s }, { rb.dst });
+
+            const int     K       = (int) rb.w->ne[0];
+            const int     nrows_w = (int) rb.w->ne[1];
+            const int     nrows   = (int) rb.dst->ne[0];
+            const int64_t ncols   = ggml_nrows(rb.dst);
+            ggml_metal_kargs_rel_bias args = { K, nrows_w, nrows, ncols };
+            auto pipeline = ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_rel_bias", K == 16 ? 16 : 0, 0, 0);
+            ggml_metal_encoder_t enc = ctx->enc;
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(rb.w),   1);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(rb.r),   2);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(rb.s),   3);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(rb.dst), 4);
+            const int gx = (nrows + 63)/64;
+            const int gy = (int) std::min<int64_t>((ncols + 15)/16, 16);
+            ggml_metal_encoder_dispatch_threadgroups(enc, gx, gy, 1, 64, 1, 1);
+            return n;
+        }
     }
 
     // a gate that the matmul after it applies to its input: nothing runs and nothing is read or written

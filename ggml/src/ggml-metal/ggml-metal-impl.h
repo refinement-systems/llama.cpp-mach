@@ -1796,6 +1796,13 @@ typedef struct {
 } ggml_metal_kargs_rel_attn;
 
 typedef struct {
+    int32_t  K;
+    int32_t  nrows_w;
+    int32_t  nrows;
+    int64_t  ncols;
+} ggml_metal_kargs_rel_bias;
+
+typedef struct {
     int64_t  np;
 } ggml_metal_kargs_opt_step_adamw;
 
