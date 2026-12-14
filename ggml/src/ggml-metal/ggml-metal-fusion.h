@@ -169,7 +169,6 @@ typedef struct ggml_metal_depth_mix {
     const struct ggml_tensor * query; // [n, Q]
     const struct ggml_tensor * w;     // the weight of the tail or NULL
     const struct ggml_tensor * dst;
-    const struct ggml_tensor * scr;   // the CONCAT that the kernels skip, their scratch
     int   n_tg;
     int   norm;
     float eps;

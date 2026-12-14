@@ -452,7 +452,8 @@ kernel void kernel_flash_attn_ext_vec(
                             const int iq1_q = iq1*Q + qq;
                             if (iq1_q < args.ne01) {
                                 const int col = FC_flash_attn_ext_vec_has_sparse ? spidx[NE*tx + ty] : (ic_col + NE*tx + ty);
-                                if (col >= 0 && col < args.ne30) {
+                                const int rb_cols = FC_flash_attn_ext_vec_has_mask ? args.ne30 : args.ne11;
+                                if (col >= 0 && col < rb_cols) {
                                     const int q_tok = (int) iq3*args.ne01 + iq1_q;
                                     device const float   * rb_row = (device const float   *) (rbias      + (uint64_t) q_tok*args.nb62 + (uint64_t) iq2*args.nb61);
                                     device const int32_t * rb_idx = (device const int32_t *) (rbias_idxs + (uint64_t) q_tok*args.nb71);

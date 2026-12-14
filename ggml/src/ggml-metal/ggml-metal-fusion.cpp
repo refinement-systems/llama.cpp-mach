@@ -3,6 +3,7 @@
 #include "ggml-metal-common.h"
 #include "ggml-metal-device.h"
 #include "ggml-metal-impl.h"
+#include "ggml-metal-ops.h"
 
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
@@ -1498,7 +1499,7 @@ bool ggml_metal_depth_mix_match(const ggml_cgraph * gf, int i, ggml_metal_fusion
             const ggml_tensor * mul = gf->nodes[t + 2];
             const ggml_tensor * mw  = mul->src[0] == rn ? mul->src[1] : mul->src[0];
             if ((mul->src[0] == rn || mul->src[1] == rn) && mw != rn && mw->type == GGML_TYPE_F32 && ggml_is_contiguous(mw) &&
-                ggml_nelements(mw) == n && ggml_nelements(mul) == n*T && ggml_is_contiguous(mul)) {
+                rn->ne[0] == n && mw->ne[0] == n && ggml_nelements(mw) == n && ggml_nelements(mul) == n*T && ggml_is_contiguous(mul)) {
                 w        = mw;
                 dst      = mul;
                 eps_tail = ggml_get_op_params_f32(rn, 0);
@@ -1534,7 +1535,6 @@ bool ggml_metal_depth_mix_match(const ggml_cgraph * gf, int i, ggml_metal_fusion
     dm->eps      = norm ? ggml_get_op_params_f32(node, 0) : 0.0f;
     dm->scale    = ggml_get_op_params_f32(sm, 0);
     dm->eps_tail = eps_tail;
-    dm->scr      = cc;
     dm->n_tg     = (int) T;
 
     if (mode == GGML_METAL_FUSION_STRUCTURAL) {
@@ -1700,13 +1700,18 @@ static bool ggml_metal_rel_attn_match_fa(const ggml_cgraph * gf, int i, ggml_met
         }
     }
 
-    // partial sums fit in FLASH_ATTN_EXT's pre-allocated extra_tmp (32 * H * (D + 2) * sizeof(float)), so cap n_c <= 32
-    const int64_t R   = H/H_kv;
-    const int64_t C   = std::min<int64_t>(n_kv, std::max<int64_t>(256, GGML_PAD((n_kv + 31)/32, 32)));
-    const int64_t n_c = (n_kv + C - 1)/C;
-    const int64_t nsg = n_c > 1 ? 4 : 8;
-    const size_t  smem = GGML_PAD((size_t) (R*C + nsg*R*(2 + D))*sizeof(float), 16);
-    if (n_c > 32 || smem > 32768) {
+    // partial sums fit in FLASH_ATTN_EXT's pre-allocated extra_tmp (scaled for ne01 == 1 so C = 256 holds at all KV depths)
+    const size_t  extra_tmp = ggml_metal_op_flash_attn_ext_extra_tmp(fa);
+    const int64_t max_nc    = (int64_t) (extra_tmp / ((size_t) H*(D + 2)*sizeof(float)));
+    if (max_nc < 1) {
+        return false;
+    }
+    const int64_t R    = H/H_kv;
+    const int64_t C    = std::min<int64_t>(n_kv, std::max<int64_t>(256, GGML_PAD((n_kv + max_nc - 1)/max_nc, 32)));
+    const int64_t n_c  = (n_kv + C - 1)/C;
+    const int64_t nsg  = n_c > 1 ? 4 : 8;
+    const size_t  smem = GGML_PAD(std::max<size_t>((size_t) (R*C + 2*nsg*R), (size_t) (nsg*D))*sizeof(float), 16);
+    if (n_c > max_nc || smem > 32768) {
         return false;
     }
 
@@ -2512,6 +2517,7 @@ void ggml_metal_fusion_add_alloc_deps(
             }
             ggml_metal_rel_attn ra;
             if (id == GGML_METAL_FUSION_REL_ATTN && ggml_metal_rel_attn_match(gf, i, GGML_METAL_FUSION_STRUCTURAL, &ra) && ra.rw) {
+                add_alloc_dep(user_data, const_cast<ggml_tensor *>(ra.rw), last);
                 add_alloc_dep(user_data, const_cast<ggml_tensor *>(ra.rr), last);
                 add_alloc_dep(user_data, const_cast<ggml_tensor *>(ra.rs), last);
             }

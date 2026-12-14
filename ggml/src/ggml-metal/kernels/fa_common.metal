@@ -438,8 +438,9 @@ void kernel_flash_attn_ext_impl(
                         device const float   * rb_row = (device const float   *) (rbias      + (uint64_t) q_tok*args.nb62 + (uint64_t) iq2*args.nb61);
                         device const int32_t * rb_idx = (device const int32_t *) (rbias_idxs + (uint64_t) q_tok*args.nb71);
                         const int c0 = ic_col + 2*tiisg;
-                        if (c0     < args.ne30) { mv2[0] += rb_row[rb_idx[c0    ]]; }
-                        if (c0 + 1 < args.ne30) { mv2[1] += rb_row[rb_idx[c0 + 1]]; }
+                        const int rb_cols = FC_flash_attn_ext_has_mask ? args.ne30 : args.ne11;
+                        if (c0     < rb_cols) { mv2[0] += rb_row[rb_idx[c0    ]]; }
+                        if (c0 + 1 < rb_cols) { mv2[1] += rb_row[rb_idx[c0 + 1]]; }
                     }
                     if (FC_flash_attn_ext_has_bias) {
                         s2 += s2_t(mv2)*slope;

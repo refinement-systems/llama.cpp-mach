@@ -1751,7 +1751,6 @@ typedef struct {
 // the most rows and queries of a fused depth mix
 #define GGML_METAL_DEPTH_MIX_MAX_B 16
 #define GGML_METAL_DEPTH_MIX_MAX_Q 4
-#define GGML_METAL_DEPTH_MIX_NTH   256
 
 typedef struct {
     int32_t  n;
