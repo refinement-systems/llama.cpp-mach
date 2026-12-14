@@ -228,18 +228,20 @@ kernel void kernel_trellis_rot_in(
     const ushort nth = ntg3.x;
     const int n    = args.n;
     const int m    = args.m;
-    const int slot = tgpig.y / args.n_part;
-    const int p    = tgpig.y % args.n_part;
-    const int e    = trellis_expert(args, ids, slot);
+    const int slot = args.shared_xr ? (int) tgpig.y : (int) (tgpig.y / args.n_part);
+    const int p    = args.shared_xr ? 0 : (int) (tgpig.y % args.n_part);
+    const int e    = args.shared_xr ? 0 : trellis_expert(args, ids, slot);
     const int im   = e*args.n_part + p;
     const int blk  = args.blk_in;
     const int c0   = tgpig.x*blk;
     const bool rot = desc[im*8] != TRELLIS_KIND_NVFP4;
 
-    device const float * xs = (device const float *) (x + (slot % args.n_used % args.n_x)*args.nb_x1 + (slot / args.n_used)*args.nb_x2);
+    device const float * xs = args.shared_xr
+        ? (device const float *) (x + (int64_t) slot*args.nb_x2)
+        : (device const float *) (x + (slot % args.n_used % args.n_x)*args.nb_x1 + (slot / args.n_used)*args.nb_x2);
     device const float * si = io + (int64_t) e*(n + m*args.n_part);
     device const uchar * su = signs + (int64_t) im*(n/8 + m/8);
-    device       float * xo = (device float *) (scr + args.o_xr) + ((int64_t) slot*args.n_part + p)*n;
+    device       float * xo = (device float *) (scr + args.o_xr) + (args.shared_xr ? (int64_t) slot*n : ((int64_t) slot*args.n_part + p)*n);
 
     if (!rot || args.rot_in <= 1) {
         for (int c = c0 + tid; c < min(c0 + blk, n); c += nth) {
@@ -586,6 +588,36 @@ kernel void kernel_trellis_rot_out(
     }
 }
 
+// 0-ULP weighted combine + elementwise epilogue after 24-TG in-place rot_out into z
+kernel void kernel_trellis_comb_epi(
+        constant ggml_metal_kargs_trellis_mm  & args,
+        constant ggml_metal_kargs_trellis_epi & epi,
+        device const float * z,
+        device       float * out,
+        device const float * past,
+        device const float * cw,
+        device const float * dyn,
+        device const float * res,
+        device const float * gate,
+        device       float * state,
+        device const float * ew,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tid  [[thread_index_in_threadgroup]],
+        ushort3 ntg3[[threads_per_threadgroup]]) {
+    const int r = (int) tgpig.x*ntg3.x + tid;
+    const int m = args.m;
+    if (r >= m) {
+        return;
+    }
+    const int nb = args.n_used;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const float v = z[(int64_t) b*m + r]*ew[b*epi.ew_s1];
+        acc = b == 0 ? v : acc + v;
+    }
+    out[r] = trellis_epi_elem(epi, r, acc, past, cw, dyn, res, gate, state);
+}
+
 // z = T xr for more than one token: one simdgroup per 16-row strip and k-split, a lane takes row lane/2 and 8 columns of each tile
 kernel void kernel_trellis_mm(
         constant ggml_metal_kargs_trellis_mm & args,
@@ -679,7 +711,7 @@ kernel void kernel_trellis_mm(
     device const float * xr_base = (device const float *) (scr + args.o_xr) + ci;
     uint xo[GGML_METAL_TRELLIS_NS];
     FOR_UNROLL (int j = 0; j < NS; ++j) {
-        xo[j] = (uint) (((int64_t) slot[j]*np + p)*n);
+        xo[j] = (uint) (args.shared_xr ? (int64_t) (slot[j]/args.n_used)*n : ((int64_t) slot[j]*np + p)*n);
     }
 
     device const half  * g   = gamma + (int64_t) im*(Mb + Nb);
@@ -926,7 +958,8 @@ kernel void kernel_trellis_mm_mma(
     device const float * xr_base = (device const float *) (scr + args.o_xr);
     const int   bj      = tid >> 2;         // 0..31 slot index for cooperative sb load
     const int   bk4     = (tid & 3) << 2;   // 0, 4, 8, 12
-    const int64_t xr_j_off = bj < cnt ? ((int64_t) s_slot[bj]*np + p)*n + bk4 : 0;
+    const int64_t xr_j_off = bj < cnt
+        ? (args.shared_xr ? (int64_t) (s_slot[bj]/args.n_used)*n : ((int64_t) s_slot[bj]*np + p)*n) + bk4 : 0;
 
     threadgroup float * sa_sg_f = sa + sgitg*256;
 
@@ -1241,7 +1274,7 @@ kernel void kernel_trellis_mv(
     if (active) {
         device const half  * g    = gamma + (int64_t) im*(Mb + Nb);
         device const uint  * cw   = codes + ((uint) d[2] >> 1);
-        device const float * xr   = (device const float *) (scr + args.o_xr) + ((int64_t) u*np + p)*n;
+        device const float * xr   = (device const float *) (scr + args.o_xr) + (args.shared_xr ? (int64_t) (u/args.n_used)*n : ((int64_t) u*np + p)*n);
         device const float * rbr0 = has_rbs ? rbs + (int64_t) (a*16 + r0)*args.n_rbs : nullptr;
         device const float * rbr1 = has_rbs ? rbs + (int64_t) (a*16 + r1)*args.n_rbs : nullptr;
         const int gw = has_rbs ? n/args.n_rbs : 1;
