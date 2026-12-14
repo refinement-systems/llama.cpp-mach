@@ -317,6 +317,7 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             const int gx = (nrows + 63)/64;
             const int gy = (int) std::min<int64_t>((ncols + 15)/16, 16);
             ggml_metal_encoder_dispatch_threadgroups(enc, gx, gy, 1, 64, 1, 1);
+            ctx->own_ranges = false;
             return n;
         }
     }
@@ -887,7 +888,8 @@ static int ggml_metal_op_rel_attn(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, ra.sv ? ggml_metal_get_buffer_id(ra.sv->src[1]) : bid_dst, 17);
         ggml_metal_encoder_set_buffer  (enc, ra.sk ? ggml_metal_get_buffer_id(ra.sk) : bid_dst, 18);
         ggml_metal_encoder_set_buffer  (enc, ra.sv ? ggml_metal_get_buffer_id(ra.sv) : bid_dst, 19);
-        ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD((args.R*args.C + nsg*args.R*(2 + (args.v_rows ? D : 0)))*sizeof(float), 16), 0);
+        const size_t smem = GGML_PAD(std::max<size_t>((size_t) (args.R*args.C + 2*nsg*args.R), args.v_rows ? (size_t) (nsg*D) : 0)*sizeof(float), 16);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
         ggml_metal_encoder_dispatch_threadgroups(enc, ra.n_c, H_kv, 1, 32*nsg, 1, 1);
     }
     if (ra.n_c > 1) {
@@ -4041,7 +4043,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
 
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
-  //GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
+    GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
   //GGML_TENSOR_LOCALS(uint64_t, nb1, op->src[1], nb);
     GGML_TENSOR_LOCALS( int32_t, ne2, op->src[2], ne);
     GGML_TENSOR_LOCALS(uint64_t, nb2, op->src[2], nb);
@@ -4050,9 +4052,9 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
 
     size_t res = 0;
 
-    // note: always reserve the temp buffer to avoid graph reallocations
+    // note: always reserve the temp buffer to avoid graph reallocations; for 1-token decode allow C = 256 chunks across long KV
     if (true) {
-        const int64_t nwg = 32;
+        const int64_t nwg = ne01 == 1 ? std::max<int64_t>(32, (ne11 + 255)/256) : 32;
         const int64_t ne01_max = std::min(ne01, 32);
 
         // temp buffer for writing the results from each workgroup
@@ -7968,10 +7970,17 @@ struct ggml_metal_trellis_desc_info {
     int colg_flags;
 };
 
+static bool ggml_metal_trellis_host_readable(const ggml_tensor * t) {
+    if (!t || !t->data || t->op != GGML_OP_NONE || (t->view_src && t->view_src->op != GGML_OP_NONE)) {
+        return false;
+    }
+    ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+    return buf && ggml_backend_buffer_is_metal(buf) && ggml_metal_buffer_is_shared((ggml_metal_buffer_t) buf->context);
+}
+
 // the decode paths and uniform properties of the matrices of desc, conservative when the host cannot read it
 static ggml_metal_trellis_desc_info ggml_metal_trellis_desc_analyze(const ggml_tensor * desc) {
-    ggml_backend_buffer_t buf = desc->view_src ? desc->view_src->buffer : desc->buffer;
-    if (!buf || !desc->data || !ggml_metal_buffer_is_shared((ggml_metal_buffer_t) buf->context) || desc->ne[1] <= 0) {
+    if (!ggml_metal_trellis_host_readable(desc) || desc->ne[1] <= 0) {
         return {
             GGML_METAL_TRELLIS_PATH_HASH | GGML_METAL_TRELLIS_PATH_VHASH | GGML_METAL_TRELLIS_PATH_ANY | GGML_METAL_TRELLIS_PATH_NVFP4,
             0,
@@ -8003,13 +8012,8 @@ static ggml_metal_trellis_desc_info ggml_metal_trellis_desc_analyze(const ggml_t
 
 // true when every (expert, part) matrix in desc has a non-NVFP4 kind and byte-identical input sign vector su
 static bool ggml_metal_trellis_su_shared(const ggml_tensor * desc, const ggml_tensor * signs, int n, int m) {
-    if (!desc || !signs || desc->ne[1] <= 1) {
-        return false;
-    }
-    ggml_backend_buffer_t dbuf = desc->view_src ? desc->view_src->buffer : desc->buffer;
-    ggml_backend_buffer_t sbuf = signs->view_src ? signs->view_src->buffer : signs->buffer;
-    if (!dbuf || !desc->data || !ggml_metal_buffer_is_shared((ggml_metal_buffer_t) dbuf->context) ||
-        !sbuf || !signs->data || !ggml_metal_buffer_is_shared((ggml_metal_buffer_t) sbuf->context)) {
+    if (!desc || !signs || desc->ne[1] <= 1 ||
+        !ggml_metal_trellis_host_readable(desc) || !ggml_metal_trellis_host_readable(signs)) {
         return false;
     }
     const size_t su_bytes  = (size_t) (n/8);
@@ -8384,7 +8388,7 @@ int ggml_metal_op_trellis_mm(ggml_metal_op_t ctx, int idx) {
         const bool comb = epi.flags & GGML_METAL_TRELLIS_EPI_COMB;
         const bool rows = epi.flags & (GGML_METAL_TRELLIS_EPI_L2 | GGML_METAL_TRELLIS_EPI_RMS);
         if (comb && !rows && args.rot_out > 1 && n_used > 1) {
-            // 0-ULP 8-core split: rotate each (block, slot) in-place in scr+o_z across 24 TGs (3 KiB shm), then combine+epilogue
+            // 8-core split: rotate each (block, slot) in-place in scr+o_z across 24 TGs (3 KiB shm), then combine+epilogue
             ggml_metal_kargs_trellis_mm rargs = args;
             rargs.nb_d1 = (uint64_t) m*sizeof(float);
             rargs.nb_d2 = (uint64_t) n_used*m*sizeof(float);
