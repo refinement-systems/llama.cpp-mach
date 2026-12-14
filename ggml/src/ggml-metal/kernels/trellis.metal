@@ -160,9 +160,9 @@ static inline void trellis_hash8(uint A, uint B, uint a0, uint a1, threadgroup c
     const uint M = (A << 16) | (B >> 16);
     float w[8];
     FOR_UNROLL (int k = 0; k < 8; ++k) {
-        const int    t = k*B0;
-        const ushort s = (ushort) (t <= 16 ? A >> (16 - t) : M >> (32 - t));
-        w[k] = sl[((ushort) (s*(ushort) a0) >> 10) + ((ushort) (s*(ushort) a1) >> 10)];
+        const int  t = k*B0;
+        const uint s = t <= 16 ? extract_bits(A, 16 - t, 16) : extract_bits(M, 32 - t, 16);
+        w[k] = sl[extract_bits(s*a0, 10, 6) + extract_bits(s*a1, 10, 6)];
     }
     wa = float4(w[0], w[1], w[2], w[3]);
     wb = float4(w[4], w[5], w[6], w[7]);
@@ -604,7 +604,8 @@ kernel void kernel_trellis_mm(
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     const ushort nth = ntg3.x;
     const int NS = FC_trellis_ns;
-    const int PM = FC_trellis_paths ? FC_trellis_paths : (GGML_METAL_TRELLIS_PATH_HASH | GGML_METAL_TRELLIS_PATH_VHASH | GGML_METAL_TRELLIS_PATH_ANY);
+    const int PM = FC_trellis_paths ? FC_trellis_paths :
+        (GGML_METAL_TRELLIS_PATH_HASH | GGML_METAL_TRELLIS_PATH_VHASH | GGML_METAL_TRELLIS_PATH_ANY | GGML_METAL_TRELLIS_PATH_NVFP4);
     const int n  = args.n;
     const int m  = args.m;
     const int Mb = m/16;
@@ -777,7 +778,7 @@ kernel void kernel_trellis_mm(
             const float gs = TRELLIS_GS(b);
             TRELLIS_ACC(wa, wb, gs, b);
         }
-    } else if ((PM & GGML_METAL_TRELLIS_PATH_ANY) && active && kind == TRELLIS_KIND_NVFP4) {
+    } else if ((PM & GGML_METAL_TRELLIS_PATH_NVFP4) && active && kind == TRELLIS_KIND_NVFP4) {
         device const uchar * q8 = (device const uchar *) cw;
         const int64_t rb = (int64_t) (a*16 + ri)*n;
         for (int b = b0; b < b1; ++b) {
@@ -855,10 +856,11 @@ static inline void trellis_vhash_2row(
     const uint w0 = trellis_swap16(wt[wi0]);
     const uint w1 = trellis_swap16(wt[wi0 + 1 < W32 ? wi0 + 1 : 0]);
     const uint w2 = NW >= 3 ? trellis_swap16(wt[wi0 + 2 < W32 ? wi0 + 2 : wi0 + 2 - W32]) : 0;
+    const uint w3 = NW >= 4 ? trellis_swap16(wt[wi0 + 3 < W32 ? wi0 + 3 : wi0 + 3 - W32]) : 0;
 
     const uint A0 = (MAX_O == 0) ? w0 : trellis_win(w0, w1, o0);
     const uint A1 = (MAX_O == 0) ? w1 : (NW >= 3 ? trellis_win(w1, w2, o0) : (w1 << o0));
-    const uint A2 = (MAX_O == 0) ? w2 : (w2 << o0);
+    const uint A2 = (MAX_O == 0) ? w2 : (NW >= 4 ? trellis_win(w2, w3, o0) : (w2 << o0));
 
     float p0 = 0.0f;
     float p1 = 0.0f;
@@ -923,18 +925,25 @@ kernel void kernel_trellis_mv(
     const int p   = tgpig.z;
     const int u   = tgpig.y;
 
-    const int e  = trellis_expert(args, ids, u);
-    const int im = e*np + p;
+    const bool has_ids = (FC_trellis_epi & GGML_METAL_TRELLIS_MV_HAS_IDS) != 0;
+    const bool has_rbs = (FC_trellis_epi & GGML_METAL_TRELLIS_MV_HAS_RBS) != 0;
+    const int  e    = has_ids ? trellis_expert(args, ids, u) : 0;
+    const int  im   = e*np + p;
     device const int32_t * d = desc + im*8;
     const int  kind = d[0];
-    const int  bits = d[1];
+    const int  bits = FC_trellis_ns ? FC_trellis_ns : d[1];
     const uint a0   = d[4];
     const uint a1   = d[5];
-    const bool colg = d[6] == 1;
+    const bool colg = (FC_trellis_epi & GGML_METAL_TRELLIS_MV_COLG_ON)  ? true  :
+                      (FC_trellis_epi & GGML_METAL_TRELLIS_MV_COLG_OFF) ? false : (d[6] == 1);
     const int  PM   = FC_trellis_paths;
     const bool is_vhash = kind == TRELLIS_KIND_VHASH && bits >= 2 && bits <= 10;
     const bool is_hash  = kind == TRELLIS_KIND_HASH  && bits >= 1 && bits <= 4;
-    if (!(PM & (is_vhash ? GGML_METAL_TRELLIS_PATH_VHASH : is_hash ? GGML_METAL_TRELLIS_PATH_HASH : GGML_METAL_TRELLIS_PATH_ANY))) {
+    const bool is_nvfp4 = kind == TRELLIS_KIND_NVFP4;
+    if (!(PM & (is_vhash ? GGML_METAL_TRELLIS_PATH_VHASH :
+                is_hash  ? GGML_METAL_TRELLIS_PATH_HASH  :
+                is_nvfp4 ? GGML_METAL_TRELLIS_PATH_NVFP4 :
+                           GGML_METAL_TRELLIS_PATH_ANY))) {
         return;
     }
 
@@ -966,9 +975,9 @@ kernel void kernel_trellis_mv(
         device const half  * g    = gamma + (int64_t) im*(Mb + Nb);
         device const uint  * cw   = codes + ((uint) d[2] >> 1);
         device const float * xr   = (device const float *) (scr + args.o_xr) + ((int64_t) u*np + p)*n;
-        device const float * rbr0 = rbs + (int64_t) (a*16 + r0)*args.n_rbs;
-        device const float * rbr1 = rbs + (int64_t) (a*16 + r1)*args.n_rbs;
-        const int gw = args.n_rbs ? n/args.n_rbs : 1;
+        device const float * rbr0 = has_rbs ? rbs + (int64_t) (a*16 + r0)*args.n_rbs : nullptr;
+        device const float * rbr1 = has_rbs ? rbs + (int64_t) (a*16 + r1)*args.n_rbs : nullptr;
+        const int gw = has_rbs ? n/args.n_rbs : 1;
 
         if ((PM & GGML_METAL_TRELLIS_PATH_VHASH) && is_vhash) {
             const int  bp0 = 4*r0*bits;
@@ -979,60 +988,36 @@ kernel void kernel_trellis_mv(
                 device const float4 * x4 = (device const float4 *) (xr + 16*b);                        \
                 const float4 x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3];                           \
                 const float gt = (float) g[colg ? b : (a + b <= Nb - 1 ? Mb + Nb - 1 - (a + b) : Mb + Nb - 2 - (a + b))]; \
-                const int   rc = args.n_rbs ? (16*b)/gw : 0;                                           \
+                const int   rc = has_rbs ? (16*b)/gw : 0;                                              \
                 device const uint * wt = cw + ((int64_t) a*Nb + b)*(2*(B0));                           \
                 float pv0, pv1;                                                                        \
                 trellis_vhash_2row<B0>(wt, wi0, o0, a0, a1, sl, t, x0, x1, x2, x3, pv0, pv1);          \
-                acc0 += pv0*gt*(args.n_rbs ? rbr0[rc] : 1.0f);                                         \
-                acc1 += pv1*gt*(args.n_rbs ? rbr1[rc] : 1.0f);                                         \
+                acc0 += pv0*gt*(has_rbs ? rbr0[rc] : 1.0f);                                            \
+                acc1 += pv1*gt*(has_rbs ? rbr1[rc] : 1.0f);                                            \
             }
             switch (bits) {
-                case 2: TRELLIS_MV_VHASH8_LOOP(2); break;
-                case 3: TRELLIS_MV_VHASH8_LOOP(3); break;
-                case 4: TRELLIS_MV_VHASH8_LOOP(4); break;
-                case 5: TRELLIS_MV_VHASH8_LOOP(5); break;
-                case 6: TRELLIS_MV_VHASH8_LOOP(6); break;
-                case 7: TRELLIS_MV_VHASH8_LOOP(7); break;
-                case 8: TRELLIS_MV_VHASH8_LOOP(8); break;
-                default: {
-                    const int W16 = 4*bits;
-                    for (int b = lt; b < Nb; b += tpb) {
-                        device const float4 * x4 = (device const float4 *) (xr + 16*b);
-                        const float4 xq[4] = { x4[0], x4[1], x4[2], x4[3] };
-                        const float gt = (float) g[colg ? b : (a + b <= Nb - 1 ? Mb + Nb - 1 - (a + b) : Mb + Nb - 2 - (a + b))];
-                        const int   rc = args.n_rbs ? (16*b)/gw : 0;
-                        device const ushort * tw = (device const ushort *) (cw + ((int64_t) a*Nb + b)*2*bits);
-                        FOR_UNROLL (int dr = 0; dr < 2; ++dr) {
-                            const int ri = r0 + dr;
-                            float pv = 0.0f;
-                            FOR_UNROLL (int q = 0; q < 4; ++q) {
-                                const int  bp = (4*ri + q)*bits;
-                                const int  wi = bp >> 4;
-                                const uint ww = ((uint) tw[wi] << 16) | tw[wi + 1 == W16 ? 0 : wi + 1];
-                                const uint s  = (ww >> (16 - (bp & 15))) & 0xFFFF;
-                                const uint m0 = s*a0;
-                                const uint m1 = s*a1;
-                                pv += dot(float4(sl[extract_bits(m0, 16, 8)], sl[extract_bits(m0, 24, 8)],
-                                                 sl[extract_bits(m1, 16, 8)], sl[extract_bits(m1, 24, 8)]), xq[q]);
-                            }
-                            const float sc = pv*gt*(args.n_rbs ? (dr == 0 ? rbr0[rc] : rbr1[rc]) : 1.0f);
-                            if (dr == 0) acc0 += sc; else acc1 += sc;
-                        }
-                    }
-                    break;
-                }
+                case  2: TRELLIS_MV_VHASH8_LOOP(2);  break;
+                case  3: TRELLIS_MV_VHASH8_LOOP(3);  break;
+                case  4: TRELLIS_MV_VHASH8_LOOP(4);  break;
+                case  5: TRELLIS_MV_VHASH8_LOOP(5);  break;
+                case  6: TRELLIS_MV_VHASH8_LOOP(6);  break;
+                case  7: TRELLIS_MV_VHASH8_LOOP(7);  break;
+                case  8: TRELLIS_MV_VHASH8_LOOP(8);  break;
+                case  9: TRELLIS_MV_VHASH8_LOOP(9);  break;
+                case 10: TRELLIS_MV_VHASH8_LOOP(10); break;
             }
 #undef TRELLIS_MV_VHASH8_LOOP
         } else if ((PM & GGML_METAL_TRELLIS_PATH_HASH) && is_hash) {
-            const int wi0 = (lane & 7)*bits;
+            const int    wi0       = (lane & 7)*bits;
+            const ushort next_lane = (ushort) ((lane & ~7) | ((lane + 1) & 7));
 #define TRELLIS_HASH8_T(B0, A_in, B_in, wa, wb)                                                        \
             {                                                                                          \
                 const uint _M = ((A_in) << 16) | ((B_in) >> 16);                                       \
                 float _w[8];                                                                           \
                 FOR_UNROLL (int _k = 0; _k < 8; ++_k) {                                                \
-                    const int _t0 = _k*(B0);                                                           \
-                    const ushort _s = (ushort) (_t0 <= 16 ? (A_in) >> (16 - _t0) : _M >> (32 - _t0));  \
-                    _w[_k] = (float) t[((ushort) (_s*(ushort) a0) >> 10) + ((ushort) (_s*(ushort) a1) >> 10)]; \
+                    const int  _t0 = _k*(B0);                                                          \
+                    const uint _s  = _t0 <= 16 ? extract_bits((A_in), 16 - _t0, 16) : extract_bits(_M, 32 - _t0, 16); \
+                    _w[_k] = (float) t[extract_bits(_s*a0, 10, 6) + extract_bits(_s*a1, 10, 6)];       \
                 }                                                                                      \
                 (wa) = float4(_w[0], _w[1], _w[2], _w[3]);                                             \
                 (wb) = float4(_w[4], _w[5], _w[6], _w[7]);                                             \
@@ -1042,21 +1027,20 @@ kernel void kernel_trellis_mv(
                 float4 wa, wb, wc, wd;                                                                 \
                 trellis_hash8<B0>((A0), (B0w), a0, a1, sl, wa, wb);                                    \
                 TRELLIS_HASH8_T(B0, (A1), (B1w), wc, wd);                                              \
-                acc0 += (dot(wa, x0) + dot(wb, x1) + dot(wc, x2) + dot(wd, x3))*gt*(args.n_rbs ? rbr0[rc] : 1.0f); \
+                acc0 += (dot(wa, x0) + dot(wb, x1) + dot(wc, x2) + dot(wd, x3))*gt*(has_rbs ? rbr0[rc] : 1.0f); \
                 trellis_hash8<B0>((A2), (B2w), a0, a1, sl, wa, wb);                                    \
                 TRELLIS_HASH8_T(B0, (A3), (B3w), wc, wd);                                              \
-                acc1 += (dot(wa, x0) + dot(wb, x1) + dot(wc, x2) + dot(wd, x3))*gt*(args.n_rbs ? rbr1[rc] : 1.0f); \
+                acc1 += (dot(wa, x0) + dot(wb, x1) + dot(wc, x2) + dot(wd, x3))*gt*(has_rbs ? rbr1[rc] : 1.0f); \
             }
             if (bits == 1) {
-                const int wi1 = wi0 + 1 < 8 ? wi0 + 1 : 0;
                 for (int b = lt; b < Nb; b += tpb) {
                     device const float4 * x4 = (device const float4 *) (xr + 16*b);
                     const float4 x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3];
                     const float gt = (float) g[colg ? b : (a + b <= Nb - 1 ? Mb + Nb - 1 - (a + b) : Mb + Nb - 2 - (a + b))];
-                    const int   rc = args.n_rbs ? (16*b)/gw : 0;
+                    const int   rc = has_rbs ? (16*b)/gw : 0;
                     device const uint * wt = cw + ((int64_t) a*Nb + b)*8;
                     const uint w0 = trellis_swap16(wt[wi0]);
-                    const uint w1 = trellis_swap16(wt[wi1]);
+                    const uint w1 = simd_shuffle(w0, next_lane);
                     TRELLIS_HASH_EVAL(1,
                         w0, w1,
                         (w0 << 8)  | (w1 >> 24), w1 << 8,
@@ -1064,17 +1048,16 @@ kernel void kernel_trellis_mv(
                         (w0 << 24) | (w1 >> 8),  w1 << 24);
                 }
             } else if (bits == 2) {
-                const int wi1 = wi0 + 1;
-                const int wi2 = wi0 + 2 < 16 ? wi0 + 2 : 0;
                 for (int b = lt; b < Nb; b += tpb) {
                     device const float4 * x4 = (device const float4 *) (xr + 16*b);
                     const float4 x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3];
                     const float gt = (float) g[colg ? b : (a + b <= Nb - 1 ? Mb + Nb - 1 - (a + b) : Mb + Nb - 2 - (a + b))];
-                    const int   rc = args.n_rbs ? (16*b)/gw : 0;
+                    const int   rc = has_rbs ? (16*b)/gw : 0;
                     device const uint * wt = cw + ((int64_t) a*Nb + b)*16;
-                    const uint w0 = trellis_swap16(wt[wi0]);
-                    const uint w1 = trellis_swap16(wt[wi1]);
-                    const uint w2 = trellis_swap16(wt[wi2]);
+                    const uint2 w01 = *(device const uint2 *) (wt + wi0);
+                    const uint  w0  = trellis_swap16(w01.x);
+                    const uint  w1  = trellis_swap16(w01.y);
+                    const uint  w2  = simd_shuffle(w0, next_lane);
                     TRELLIS_HASH_EVAL(2,
                         w0, w1,
                         (w0 << 16) | (w1 >> 16), (w1 << 16) | (w2 >> 16),
@@ -1084,17 +1067,16 @@ kernel void kernel_trellis_mv(
             } else if (bits == 3) {
                 const int wi1 = wi0 + 1;
                 const int wi2 = wi0 + 2;
-                const int wi3 = wi0 + 3 < 24 ? wi0 + 3 : 0;
                 for (int b = lt; b < Nb; b += tpb) {
                     device const float4 * x4 = (device const float4 *) (xr + 16*b);
                     const float4 x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3];
                     const float gt = (float) g[colg ? b : (a + b <= Nb - 1 ? Mb + Nb - 1 - (a + b) : Mb + Nb - 2 - (a + b))];
-                    const int   rc = args.n_rbs ? (16*b)/gw : 0;
+                    const int   rc = has_rbs ? (16*b)/gw : 0;
                     device const uint * wt = cw + ((int64_t) a*Nb + b)*24;
                     const uint w0 = trellis_swap16(wt[wi0]);
                     const uint w1 = trellis_swap16(wt[wi1]);
                     const uint w2 = trellis_swap16(wt[wi2]);
-                    const uint w3 = trellis_swap16(wt[wi3]);
+                    const uint w3 = simd_shuffle(w0, next_lane);
                     TRELLIS_HASH_EVAL(3,
                         w0, w1,
                         (w0 << 24) | (w1 >> 8),  (w1 << 24) | (w2 >> 8),
@@ -1102,21 +1084,18 @@ kernel void kernel_trellis_mv(
                         (w2 << 8)  | (w3 >> 24), w3 << 8);
                 }
             } else {
-                const int wi1 = wi0 + 1;
-                const int wi2 = wi0 + 2;
-                const int wi3 = wi0 + 3;
-                const int wi4 = wi0 + 4 < 32 ? wi0 + 4 : 0;
                 for (int b = lt; b < Nb; b += tpb) {
                     device const float4 * x4 = (device const float4 *) (xr + 16*b);
                     const float4 x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3];
                     const float gt = (float) g[colg ? b : (a + b <= Nb - 1 ? Mb + Nb - 1 - (a + b) : Mb + Nb - 2 - (a + b))];
-                    const int   rc = args.n_rbs ? (16*b)/gw : 0;
+                    const int   rc = has_rbs ? (16*b)/gw : 0;
                     device const uint * wt = cw + ((int64_t) a*Nb + b)*32;
-                    const uint w0 = trellis_swap16(wt[wi0]);
-                    const uint w1 = trellis_swap16(wt[wi1]);
-                    const uint w2 = trellis_swap16(wt[wi2]);
-                    const uint w3 = trellis_swap16(wt[wi3]);
-                    const uint w4 = trellis_swap16(wt[wi4]);
+                    const uint4 wv = *(device const uint4 *) (wt + wi0);
+                    const uint  w0 = trellis_swap16(wv.x);
+                    const uint  w1 = trellis_swap16(wv.y);
+                    const uint  w2 = trellis_swap16(wv.z);
+                    const uint  w3 = trellis_swap16(wv.w);
+                    const uint  w4 = simd_shuffle(w0, next_lane);
                     TRELLIS_HASH_EVAL(4,
                         w0, w1,
                         w1, w2,
@@ -1132,7 +1111,7 @@ kernel void kernel_trellis_mv(
                 device const float4 * x4 = (device const float4 *) (xr + 16*b);
                 const float4 xq[4] = { x4[0], x4[1], x4[2], x4[3] };
                 const float gt = (float) g[colg ? b : (a + b <= Nb - 1 ? Mb + Nb - 1 - (a + b) : Mb + Nb - 2 - (a + b))];
-                const int   rc = args.n_rbs ? (16*b)/gw : 0;
+                const int   rc = has_rbs ? (16*b)/gw : 0;
                 device const ushort * tw = (device const ushort *) (cw + ((int64_t) a*Nb + b)*8*bits);
                 FOR_UNROLL (int dr = 0; dr < 2; ++dr) {
                     const int ri = r0 + dr;
@@ -1144,7 +1123,7 @@ kernel void kernel_trellis_mv(
                         const uint s  = (ww >> (16 - (bp & 15))) & 0xFFFF;
                         pv += sl[((s*a0 & 0xFFFF) >> 10) + ((s*a1 & 0xFFFF) >> 10)]*xq[q >> 2][q & 3];
                     }
-                    const float sc = pv*gt*(args.n_rbs ? (dr == 0 ? rbr0[rc] : rbr1[rc]) : 1.0f);
+                    const float sc = pv*gt*(has_rbs ? (dr == 0 ? rbr0[rc] : rbr1[rc]) : 1.0f);
                     if (dr == 0) acc0 += sc; else acc1 += sc;
                 }
             }
@@ -1154,7 +1133,7 @@ kernel void kernel_trellis_mv(
                 device const float4 * x4 = (device const float4 *) (xr + 16*b);
                 const float4 xq[4] = { x4[0], x4[1], x4[2], x4[3] };
                 const float gt = (float) g[colg ? b : (a + b <= Nb - 1 ? Mb + Nb - 1 - (a + b) : Mb + Nb - 2 - (a + b))];
-                const int   rc = args.n_rbs ? (16*b)/gw : 0;
+                const int   rc = has_rbs ? (16*b)/gw : 0;
                 device const ushort * tw = (device const ushort *) (cw + ((int64_t) a*Nb + b)*2*bits);
                 FOR_UNROLL (int dr = 0; dr < 2; ++dr) {
                     const int ri = r0 + dr;
@@ -1169,11 +1148,11 @@ kernel void kernel_trellis_mv(
                         pv += dot(float4(sl[extract_bits(m0, 16, 8)], sl[extract_bits(m0, 24, 8)],
                                          sl[extract_bits(m1, 16, 8)], sl[extract_bits(m1, 24, 8)]), xq[q]);
                     }
-                    const float sc = pv*gt*(args.n_rbs ? (dr == 0 ? rbr0[rc] : rbr1[rc]) : 1.0f);
+                    const float sc = pv*gt*(has_rbs ? (dr == 0 ? rbr0[rc] : rbr1[rc]) : 1.0f);
                     if (dr == 0) acc0 += sc; else acc1 += sc;
                 }
             }
-        } else if ((PM & GGML_METAL_TRELLIS_PATH_ANY) && kind == TRELLIS_KIND_NVFP4) {
+        } else if ((PM & GGML_METAL_TRELLIS_PATH_NVFP4) && is_nvfp4) {
             device const uchar * q8 = (device const uchar *) cw;
             for (int b = lt; b < Nb; b += tpb) {
                 device const float4 * x4 = (device const float4 *) (xr + 16*b);
