@@ -1676,6 +1676,7 @@ typedef struct {
     int32_t  has_io;
     int32_t  mapped;
     int32_t  gate_in;
+    int32_t  shared_xr;
     uint64_t nb_x1;
     uint64_t nb_x2;
     uint64_t nb_ids0;

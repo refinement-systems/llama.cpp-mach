@@ -8022,6 +8022,32 @@ static ggml_metal_trellis_desc_info ggml_metal_trellis_desc_analyze(const ggml_t
     return { pm, fixed_bits > 0 ? fixed_bits : 0, colg_flags };
 }
 
+// true when every (expert, part) matrix in desc has a non-NVFP4 kind and byte-identical input sign vector su
+static bool ggml_metal_trellis_su_shared(const ggml_tensor * desc, const ggml_tensor * signs, int n, int m) {
+    if (!desc || !signs || desc->ne[1] <= 1) {
+        return false;
+    }
+    ggml_backend_buffer_t dbuf = desc->view_src ? desc->view_src->buffer : desc->buffer;
+    ggml_backend_buffer_t sbuf = signs->view_src ? signs->view_src->buffer : signs->buffer;
+    if (!dbuf || !desc->data || !ggml_metal_buffer_is_shared((ggml_metal_buffer_t) dbuf->context) ||
+        !sbuf || !signs->data || !ggml_metal_buffer_is_shared((ggml_metal_buffer_t) sbuf->context)) {
+        return false;
+    }
+    const size_t su_bytes  = (size_t) (n/8);
+    const size_t im_stride = (size_t) (n/8 + m/8);
+    const char * s0 = (const char *) signs->data;
+    for (int64_t i = 0; i < desc->ne[1]; ++i) {
+        const int32_t * d = (const int32_t *) ((const char *) desc->data + i*desc->nb[1]);
+        if (d[0] == GGML_TRELLIS_KIND_NVFP4) {
+            return false;
+        }
+        if (i > 0 && memcmp(s0 + (size_t) i*im_stride, s0, su_bytes) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static int ggml_metal_trellis_est_gpu_cores(enum ggml_metal_device_id id) {
     switch (id) {
         case GGML_METAL_DEVICE_M1:
@@ -8054,6 +8080,7 @@ static ggml_metal_trellis_launch ggml_metal_trellis_mm_launch(ggml_metal_op_t ct
     const int64_t n_cores = ggml_metal_trellis_est_gpu_cores(props_dev->device_id);
 
     const ggml_tensor * desc  = op->src[1];
+    const ggml_tensor * signs = op->src[3];
     const ggml_tensor * x     = op->src[6];
     const ggml_tensor * ids   = op->src[7];
     const ggml_tensor * rbs   = op->src[8];
@@ -8143,28 +8170,32 @@ static ggml_metal_trellis_launch ggml_metal_trellis_mm_launch(ggml_metal_op_t ct
         }
     }
 
+    const bool shared_xr = ids && !io && x->ne[1] == 1 && (pm & GGML_METAL_TRELLIS_PATH_NVFP4) == 0 &&
+                           (n_used > 1 || n_part > 1) && ggml_metal_trellis_su_shared(desc, signs, n, m);
+
     ggml_metal_kargs_trellis_mm args = {
-        /*.m       =*/ m,
-        /*.n       =*/ n,
-        /*.n_part  =*/ n_part,
-        /*.n_used  =*/ n_used,
-        /*.n_x     =*/ (int32_t) x->ne[1],
-        /*.n_slot  =*/ n_slot,
-        /*.n_exp   =*/ n_exp,
-        /*.rot_in  =*/ rot_in,
-        /*.rot_out =*/ rot_out,
-        /*.blk_in  =*/ rot_in  > 1 ? rot_in  : 256,
-        /*.blk_out =*/ rot_out > 1 ? rot_out : 256,
-        /*.s_in    =*/ 1.0f/sqrtf((float) rot_in),
-        /*.s_out   =*/ 1.0f/sqrtf((float) rot_out),
-        /*.ns      =*/ ns,
-        /*.rs      =*/ rs,
-        /*.ks      =*/ ks,
-        /*.n_rbs   =*/ rbs ? (int32_t) rbs->ne[0] : 0,
-        /*.has_ids =*/ ids ? 1 : 0,
-        /*.has_io  =*/ io ? 1 : 0,
-        /*.mapped  =*/ mapped ? 1 : 0,
-        /*.gate_in =*/ 0,
+        /*.m         =*/ m,
+        /*.n         =*/ n,
+        /*.n_part    =*/ n_part,
+        /*.n_used    =*/ n_used,
+        /*.n_x       =*/ (int32_t) x->ne[1],
+        /*.n_slot    =*/ n_slot,
+        /*.n_exp     =*/ n_exp,
+        /*.rot_in    =*/ rot_in,
+        /*.rot_out   =*/ rot_out,
+        /*.blk_in    =*/ rot_in  > 1 ? rot_in  : 256,
+        /*.blk_out   =*/ rot_out > 1 ? rot_out : 256,
+        /*.s_in      =*/ 1.0f/sqrtf((float) rot_in),
+        /*.s_out     =*/ 1.0f/sqrtf((float) rot_out),
+        /*.ns        =*/ ns,
+        /*.rs        =*/ rs,
+        /*.ks        =*/ ks,
+        /*.n_rbs     =*/ rbs ? (int32_t) rbs->ne[0] : 0,
+        /*.has_ids   =*/ ids ? 1 : 0,
+        /*.has_io    =*/ io ? 1 : 0,
+        /*.mapped    =*/ mapped ? 1 : 0,
+        /*.gate_in   =*/ 0,
+        /*.shared_xr =*/ shared_xr ? 1 : 0,
         /*.nb_x1   =*/ x->nb[1],
         /*.nb_x2   =*/ x->nb[2],
         /*.nb_ids0 =*/ ids ? ids->nb[0] : 0,
@@ -8201,8 +8232,9 @@ static void ggml_metal_trellis_rot_in(ggml_metal_op_t ctx, const ggml_tensor * o
     ggml_metal_encoder_set_buffer  (enc, op->src[9] ? ggml_metal_get_buffer_id(op->src[9]) : bid_dst, 5);
     ggml_metal_encoder_set_buffer  (enc, bid_scr, 6);
     ggml_metal_encoder_set_buffer  (enc, gb ? ggml_metal_get_buffer_id(gb) : bid_scr, 7);
+    const int gy_in = args.shared_xr ? (args.n_slot / args.n_used) : (args.n_slot*args.n_part);
     ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD(args.blk_in*sizeof(float), 16), 0);
-    ggml_metal_encoder_dispatch_threadgroups(enc, (args.n + args.blk_in - 1)/args.blk_in, args.n_slot*args.n_part, 1, 256, 1, 1);
+    ggml_metal_encoder_dispatch_threadgroups(enc, (args.n + args.blk_in - 1)/args.blk_in, gy_in, 1, 256, 1, 1);
 }
 
 // the main kernel of a trellis matmul: the partial outputs of each strip of rows in its scratch
@@ -8368,35 +8400,86 @@ int ggml_metal_op_trellis_mm(ggml_metal_op_t ctx, int idx) {
         const ggml_metal_buffer_id bid_out = epi.flags ? ggml_metal_get_buffer_id(epi.out) : bid_dst;
         auto bid_or_out = [&](const ggml_tensor * t) { return t ? ggml_metal_get_buffer_id(t) : bid_out; };
 
-        auto pipeline = ggml_metal_library_get_pipeline_trellis(lib, "kernel_trellis_rot_out", 0, epi.flags, 0);
-        ggml_metal_encoder_set_pipeline(enc, pipeline);
-        ggml_metal_encoder_set_bytes   (enc, &args,  sizeof(args),  0);
-        ggml_metal_encoder_set_bytes   (enc, &eargs, sizeof(eargs), 1);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(desc),  2);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(signs), 3);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(scale), 4);
-        ggml_metal_encoder_set_buffer  (enc, bid_ids, 5);
-        ggml_metal_encoder_set_buffer  (enc, bid_io,  6);
-        ggml_metal_encoder_set_buffer  (enc, bid_scr, 7);
-        ggml_metal_encoder_set_buffer  (enc, bid_out, 8);
-        ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.past),  9);
-        ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.cw),    10);
-        ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.dyn),   11);
-        ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.res),   12);
-        ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.gate),  13);
-        ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.rw),    14);
-        ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.f),     15);
-        ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.state), 16);
-        ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.ew),    17);
-
         // situ: both parts of a slot per threadgroup, combine: every slot
         const bool situ = epi.flags & GGML_METAL_TRELLIS_EPI_SITU;
         const bool comb = epi.flags & GGML_METAL_TRELLIS_EPI_COMB;
-        const int  nb   = situ ? n_part : comb ? n_used : 1;
-        const int  want = comb ? 512 : 256;
-        const int  nth  = std::min(want, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
-        ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD(nb*args.blk_out*sizeof(float), 16), 0);
-        ggml_metal_encoder_dispatch_threadgroups(enc, (m + args.blk_out - 1)/args.blk_out, situ ? n_slot : comb ? 1 : n_slot*n_part, 1, nth, 1, 1);
+        const bool rows = epi.flags & (GGML_METAL_TRELLIS_EPI_L2 | GGML_METAL_TRELLIS_EPI_RMS);
+        if (comb && !rows && args.rot_out > 1 && n_used > 1) {
+            // 0-ULP 8-core split: rotate each (block, slot) in-place in scr+o_z across 24 TGs (3 KiB shm), then combine+epilogue
+            ggml_metal_kargs_trellis_mm rargs = args;
+            rargs.nb_d1 = (uint64_t) m*sizeof(float);
+            rargs.nb_d2 = (uint64_t) n_used*m*sizeof(float);
+            ggml_metal_buffer_id bid_z = bid_scr;
+            bid_z.offs += args.o_z;
+
+            auto pipe_rot = ggml_metal_library_get_pipeline_trellis(lib, "kernel_trellis_rot_out", 0, 0, 0);
+            ggml_metal_encoder_set_pipeline(enc, pipe_rot);
+            ggml_metal_encoder_set_bytes   (enc, &rargs, sizeof(rargs), 0);
+            ggml_metal_encoder_set_bytes   (enc, &eargs, sizeof(eargs), 1);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(desc),  2);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(signs), 3);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(scale), 4);
+            ggml_metal_encoder_set_buffer  (enc, bid_ids, 5);
+            ggml_metal_encoder_set_buffer  (enc, bid_io,  6);
+            ggml_metal_encoder_set_buffer  (enc, bid_scr, 7);
+            ggml_metal_encoder_set_buffer  (enc, bid_z,   8);
+            ggml_metal_encoder_set_buffer  (enc, bid_out, 9);
+            ggml_metal_encoder_set_buffer  (enc, bid_out, 10);
+            ggml_metal_encoder_set_buffer  (enc, bid_out, 11);
+            ggml_metal_encoder_set_buffer  (enc, bid_out, 12);
+            ggml_metal_encoder_set_buffer  (enc, bid_out, 13);
+            ggml_metal_encoder_set_buffer  (enc, bid_out, 14);
+            ggml_metal_encoder_set_buffer  (enc, bid_out, 15);
+            ggml_metal_encoder_set_buffer  (enc, bid_out, 16);
+            ggml_metal_encoder_set_buffer  (enc, bid_out, 17);
+            const int nth_rot = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipe_rot));
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD(args.blk_out*sizeof(float), 16), 0);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (m + args.blk_out - 1)/args.blk_out, n_used, 1, nth_rot, 1, 1);
+
+            ggml_metal_op_concurrency_reset(ctx);
+
+            auto pipe_comb = ggml_metal_library_get_pipeline_trellis(lib, "kernel_trellis_comb_epi", 0, epi.flags, 0);
+            ggml_metal_encoder_set_pipeline(enc, pipe_comb);
+            ggml_metal_encoder_set_bytes   (enc, &args,  sizeof(args),  0);
+            ggml_metal_encoder_set_bytes   (enc, &eargs, sizeof(eargs), 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_z,   2);
+            ggml_metal_encoder_set_buffer  (enc, bid_out, 3);
+            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.past),  4);
+            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.cw),    5);
+            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.dyn),   6);
+            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.res),   7);
+            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.gate),  8);
+            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.state), 9);
+            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.ew),    10);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (m + 255)/256, 1, 1, 256, 1, 1);
+        } else {
+            auto pipeline = ggml_metal_library_get_pipeline_trellis(lib, "kernel_trellis_rot_out", 0, epi.flags, 0);
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args,  sizeof(args),  0);
+            ggml_metal_encoder_set_bytes   (enc, &eargs, sizeof(eargs), 1);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(desc),  2);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(signs), 3);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(scale), 4);
+            ggml_metal_encoder_set_buffer  (enc, bid_ids, 5);
+            ggml_metal_encoder_set_buffer  (enc, bid_io,  6);
+            ggml_metal_encoder_set_buffer  (enc, bid_scr, 7);
+            ggml_metal_encoder_set_buffer  (enc, bid_out, 8);
+            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.past),  9);
+            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.cw),    10);
+            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.dyn),   11);
+            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.res),   12);
+            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.gate),  13);
+            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.rw),    14);
+            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.f),     15);
+            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.state), 16);
+            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.ew),    17);
+
+            const int  nb   = situ ? n_part : comb ? n_used : 1;
+            const int  want = comb ? 512 : 256;
+            const int  nth  = std::min(want, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD(nb*args.blk_out*sizeof(float), 16), 0);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (m + args.blk_out - 1)/args.blk_out, situ ? n_slot : comb ? 1 : n_slot*n_part, 1, nth, 1, 1);
+        }
     }
 
     return n_fuse;
