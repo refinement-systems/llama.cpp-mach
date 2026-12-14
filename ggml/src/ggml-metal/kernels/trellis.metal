@@ -604,6 +604,7 @@ kernel void kernel_trellis_mm(
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     const ushort nth = ntg3.x;
     const int NS = FC_trellis_ns;
+    const int PM = FC_trellis_paths ? FC_trellis_paths : (GGML_METAL_TRELLIS_PATH_HASH | GGML_METAL_TRELLIS_PATH_VHASH | GGML_METAL_TRELLIS_PATH_ANY);
     const int n  = args.n;
     const int m  = args.m;
     const int Mb = m/16;
@@ -673,9 +674,11 @@ kernel void kernel_trellis_mm(
         acc[j] = 0.0f;
     }
 
-    device const float * xd[GGML_METAL_TRELLIS_NS];
+    // uniform per-slot float offsets from (scr + o_xr), keeping lane-varying ci in a single base pointer
+    device const float * xr_base = (device const float *) (scr + args.o_xr) + ci;
+    uint xo[GGML_METAL_TRELLIS_NS];
     FOR_UNROLL (int j = 0; j < NS; ++j) {
-        xd[j] = (device const float *) (scr + args.o_xr) + ((int64_t) slot[j]*np + p)*n + ci;
+        xo[j] = (uint) (((int64_t) slot[j]*np + p)*n);
     }
 
     device const half  * g   = gamma + (int64_t) im*(Mb + Nb);
@@ -685,19 +688,23 @@ kernel void kernel_trellis_mm(
 
 // acc[j] += gs * <(wa, wb), x[16 b + ci, +8)> for the unit's slots
 #define TRELLIS_ACC(wa, wb, gs, b)                                                            \
-    FOR_UNROLL (int j = 0; j < NS; ++j) {                                                    \
-        if (j < cnt) {                                                                       \
-            const float4 xa = *(device const float4 *) (xd[j] + 16*(b));                    \
-            const float4 xb = *(device const float4 *) (xd[j] + 16*(b) + 4);                \
-            acc[j] += (gs)*(dot((wa), xa) + dot((wb), xb));                                  \
-        }                                                                                    \
-    }
+    do {                                                                                      \
+        device const float * xr_b = xr_base + 16*(b);                                         \
+        FOR_UNROLL (int j = 0; j < NS; ++j) {                                                 \
+            if (j < cnt) {                                                                    \
+                device const float * xj = xr_b + xo[j];                                       \
+                const float4 xa = *(device const float4 *) (xj);                              \
+                const float4 xb = *(device const float4 *) (xj + 4);                          \
+                acc[j] += (gs)*(dot((wa), xa) + dot((wb), xb));                               \
+            }                                                                                 \
+        }                                                                                     \
+    } while (0)
 
 // the tile scale: wave or column gamma, times the row-group scale
 #define TRELLIS_GS(b) ((float) g[colg ? (b) : (a + (b) <= Nb - 1 ? Mb + Nb - 1 - (a + (b)) : Mb + Nb - 2 - (a + (b)))]* \
         (args.n_rbs ? rbr[(16*(b))/gw] : 1.0f))
 
-    if (active && kind == TRELLIS_KIND_VHASH) {
+    if ((PM & GGML_METAL_TRELLIS_PATH_VHASH) && active && kind == TRELLIS_KIND_VHASH) {
         const int W32 = 2*bits;
         const int pb  = 2*lane*bits;
         const int j0  = pb >> 5;
@@ -723,7 +730,7 @@ kernel void kernel_trellis_mm(
             const float gs = TRELLIS_GS(b);
             TRELLIS_ACC(wa, wb, gs, b);
         }
-    } else if (active && kind == TRELLIS_KIND_HASH && bits <= 4) {
+    } else if ((PM & GGML_METAL_TRELLIS_PATH_HASH) && active && kind == TRELLIS_KIND_HASH && bits <= 4) {
         const int W32 = 8*bits;
         const int pb  = 8*lane*bits;
         const int j0  = pb >> 5;
@@ -753,7 +760,7 @@ kernel void kernel_trellis_mm(
             default: TRELLIS_HASH_LOOP(4); break;
         }
 #undef TRELLIS_HASH_LOOP
-    } else if (active && kind == TRELLIS_KIND_HASH) {
+    } else if ((PM & GGML_METAL_TRELLIS_PATH_ANY) && active && kind == TRELLIS_KIND_HASH) {
         const int W16 = 16*bits;
         for (int b = b0; b < b1; ++b) {
             device const ushort * tw = (device const ushort *) (cw + ((int64_t) a*Nb + b)*8*bits);
@@ -770,7 +777,7 @@ kernel void kernel_trellis_mm(
             const float gs = TRELLIS_GS(b);
             TRELLIS_ACC(wa, wb, gs, b);
         }
-    } else if (active && kind == TRELLIS_KIND_NVFP4) {
+    } else if ((PM & GGML_METAL_TRELLIS_PATH_ANY) && active && kind == TRELLIS_KIND_NVFP4) {
         device const uchar * q8 = (device const uchar *) cw;
         const int64_t rb = (int64_t) (a*16 + ri)*n;
         for (int b = b0; b < b1; ++b) {
