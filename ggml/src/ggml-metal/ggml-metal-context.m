@@ -645,10 +645,17 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 static int    s_prof_samples = 0;
                 static double s_span_ms[5];
                 static double s_sum_ms[5];
+                static int    s_last_n_cbs   = 0;
                 const bool do_prof = (prof_json != NULL && prof_json[0] != '\0' && !s_prof_done && gf->n_nodes >= prof_min);
                 if (do_prof && s_prof_uid != gr->uid) {
                     s_prof_uid     = gr->uid;
                     s_prof_samples = 0;
+                }
+                if (do_prof && s_prof_samples == 5) {
+                    s_prof_done = true;
+                    ggml_metal_rec_profile_json(
+                        gr->rec, ctx->dev, gf->n_nodes, gr->uid,
+                        s_span_ms, s_sum_ms, 5, s_last_n_cbs, prof_json);
                 }
 
                 id<MTLCommandBuffer> prof_cbs[64];
@@ -667,12 +674,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                     [ctx->cmd_bufs_ext addObject:cmd_buf];
 
                     ctx->cmd_buf_last = cmd_buf;
-                    if (do_prof && n_prof_cbs < 64) {
+                    if (do_prof && !s_prof_done && n_prof_cbs < 64) {
                         prof_cbs[n_prof_cbs++] = cmd_buf;
                     }
                 }
 
-                if (do_prof && n_prof_cbs > 0) {
+                if (do_prof && !s_prof_done && n_prof_cbs > 0) {
                     [prof_cbs[n_prof_cbs - 1] waitUntilCompleted];
                     const double t0 = [prof_cbs[0] GPUStartTime];
                     const double t1 = [prof_cbs[n_prof_cbs - 1] GPUEndTime];
@@ -682,13 +689,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                     }
                     s_span_ms[s_prof_samples] = (t1 - t0) * 1000.0;
                     s_sum_ms[s_prof_samples]  = sum_cb;
+                    s_last_n_cbs              = n_prof_cbs;
                     s_prof_samples++;
-                    if (s_prof_samples == 5) {
-                        s_prof_done = true;
-                        ggml_metal_rec_profile_json(
-                            gr->rec, ctx->dev, gf->n_nodes, gr->uid,
-                            s_span_ms, s_sum_ms, 5, n_prof_cbs, prof_json);
-                    }
                 }
 
                 return GGML_STATUS_SUCCESS;
