@@ -1881,6 +1881,190 @@ kernel void kernel_depth_mix_norm(
     }
 }
 
+// single-TG-per-token fused depth_mix for all n_tokens >= 1 (eliminates transpose copy on prefill and 284->120 decode dispatches)
+// FC_trellis_epi: bit 0 = norm, bit 1 = tail (post-RMSNorm * w)
+kernel void kernel_depth_mix(
+        constant ggml_metal_kargs_depth_mix & args,
+        device const float * stack,
+        device const float * cur,
+        device const float * query,
+        device const float * w,
+        device       float * dst,
+        threadgroup  float * shm [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tid  [[thread_index_in_threadgroup]],
+        ushort3 ntg3 [[threads_per_threadgroup]]) {
+    const ushort nth  = ntg3.x;
+    const ushort lane = tid & 31;
+    const ushort sg   = tid >> 5;
+    const ushort nsg  = nth >> 5;
+    const int    n    = args.n;
+    const int    B    = args.B;
+    const int    B0   = B - 1;
+    const int    Q    = args.Q;
+    const int    t    = (int) tgpig.x;
+    const bool   do_norm = (FC_trellis_epi & 1) != 0;
+    const bool   do_tail = (FC_trellis_epi & 2) != 0;
+
+    device const float * stack_t = stack + (int64_t) t*B0*n;
+    device const float * cur_t   = cur   + (int64_t) t*n;
+    device       float * dst_t   = dst   + (int64_t) t*Q*n;
+
+    constexpr int NS = GGML_METAL_DEPTH_MIX_MAX_B*GGML_METAL_DEPTH_MIX_MAX_Q;
+    threadgroup float * scores = shm;        // [NS]
+    threadgroup float * red    = shm + NS;   // [nsg * MAX_Q]
+    threadgroup float * scalar = red + nsg*GGML_METAL_DEPTH_MIX_MAX_Q; // [2]
+
+    // 1. Optional pre-RMSNorm scale of cur_t
+    float rc = 1.0f;
+    if (do_norm) {
+        float ss = 0.0f;
+        for (int i = tid; i < n; i += nth) {
+            const float v = cur_t[i];
+            ss += v*v;
+        }
+        ss = simd_sum(ss);
+        if (lane == 0) {
+            red[sg] = ss;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float tot = 0.0f;
+            for (int s = 0; s < nsg; ++s) {
+                tot += red[s];
+            }
+            scalar[0] = 1.0f/sqrt(tot/n + args.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        rc = scalar[0];
+    }
+
+    // 2. Dot products of each state b in [0, B) against each query q in [0, Q)
+    for (int b = 0; b < B; ++b) {
+        device const float * xb = (b == B0) ? cur_t : (stack_t + (int64_t) b*n);
+        float dq[GGML_METAL_DEPTH_MIX_MAX_Q];
+        FOR_UNROLL (int q = 0; q < GGML_METAL_DEPTH_MIX_MAX_Q; ++q) {
+            dq[q] = 0.0f;
+        }
+        for (int i = tid; i < n; i += nth) {
+            const float v = xb[i];
+            FOR_UNROLL (int q = 0; q < GGML_METAL_DEPTH_MIX_MAX_Q; ++q) if (q < Q) {
+                dq[q] += v*query[q*n + i];
+            }
+        }
+        FOR_UNROLL (int q = 0; q < GGML_METAL_DEPTH_MIX_MAX_Q; ++q) if (q < Q) {
+            const float s = simd_sum(dq[q]);
+            if (lane == 0) {
+                red[q*nsg + sg] = s;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < Q) {
+            float tot = 0.0f;
+            for (int s = 0; s < nsg; ++s) {
+                tot += red[tid*nsg + s];
+            }
+            scores[b*Q + tid] = args.scale*(b == B0 ? rc*tot : tot);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 3. Softmax over b in [0, B) per query q
+    if (tid < Q) {
+        const int q = tid;
+        float mx = -INFINITY;
+        for (int b = 0; b < B; ++b) {
+            mx = max(mx, scores[b*Q + q]);
+        }
+        float sum = 0.0f;
+        for (int b = 0; b < B; ++b) {
+            const float e = exp(scores[b*Q + q] - mx);
+            scores[b*Q + q] = e;
+            sum += e;
+        }
+        const float inv = 1.0f/sum;
+        for (int b = 0; b < B; ++b) {
+            scores[b*Q + q] *= inv;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4. Weighted sum + optional post-RMSNorm * w
+    if (do_tail) {
+        float sq = 0.0f;
+        if (n <= 4*nth) {
+            float reg_o[4];
+            int k = 0;
+            for (int i = tid; i < n; i += nth, ++k) {
+                float o = 0.0f;
+                for (int b = 0; b < B0; ++b) {
+                    o += scores[b]*stack_t[(int64_t) b*n + i];
+                }
+                o += scores[B0]*(rc*cur_t[i]);
+                reg_o[k] = o;
+                sq += o*o;
+            }
+            sq = simd_sum(sq);
+            if (lane == 0) {
+                red[sg] = sq;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                float tot = 0.0f;
+                for (int s = 0; s < nsg; ++s) {
+                    tot += red[s];
+                }
+                scalar[1] = 1.0f/sqrt(tot/n + args.eps_tail);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float rc_tail = scalar[1];
+            k = 0;
+            for (int i = tid; i < n; i += nth, ++k) {
+                dst_t[i] = (reg_o[k]*rc_tail)*w[i];
+            }
+        } else {
+            for (int i = tid; i < n; i += nth) {
+                float o = 0.0f;
+                for (int b = 0; b < B0; ++b) {
+                    o += scores[b]*stack_t[(int64_t) b*n + i];
+                }
+                o += scores[B0]*(rc*cur_t[i]);
+                dst_t[i] = o;
+                sq += o*o;
+            }
+            sq = simd_sum(sq);
+            if (lane == 0) {
+                red[sg] = sq;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                float tot = 0.0f;
+                for (int s = 0; s < nsg; ++s) {
+                    tot += red[s];
+                }
+                scalar[1] = 1.0f/sqrt(tot/n + args.eps_tail);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float rc_tail = scalar[1];
+            for (int i = tid; i < n; i += nth) {
+                dst_t[i] = (dst_t[i]*rc_tail)*w[i];
+            }
+        }
+    } else {
+        for (int i = tid; i < n; i += nth) {
+            const float c = rc*cur_t[i];
+            for (int q = 0; q < Q; ++q) {
+                float o = 0.0f;
+                for (int b = 0; b < B0; ++b) {
+                    o += scores[b*Q + q]*stack_t[(int64_t) b*n + i];
+                }
+                o += scores[B0*Q + q]*c;
+                dst_t[i*Q + q] = o;
+            }
+        }
+    }
+}
+
 // one-token attention of the R query heads of kv head g over the cells c*C .. c*C + C, the bias of a cell taken from a
 // table at its relative position or, with rb, computed as w[pos]*rr - rs (0 - rs past the n_pw rows of w); one chunk
 typedef struct {
