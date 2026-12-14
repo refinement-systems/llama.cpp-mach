@@ -7992,7 +7992,7 @@ static ggml_metal_trellis_launch ggml_metal_trellis_mm_launch(ggml_metal_op_t ct
     // one slot per unit: the tile kernel, a thread per tile of a band (up to 256) and bands per threadgroup until the
     // threads fill whole simdgroups; more: a simdgroup per strip of 16 rows, split over k until the grid has enough
     const bool mv = ns == 1 && !mapped;
-    const int  pm = mv ? ggml_metal_trellis_paths_used(desc) : 0;
+    const int  pm = ggml_metal_trellis_paths_used(desc);
     int rs = 1;
     int ks = 1;
     if (mv) {
@@ -8022,9 +8022,9 @@ static ggml_metal_trellis_launch ggml_metal_trellis_mm_launch(ggml_metal_op_t ct
             }
         }
     } else {
-        auto pipeline = ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mm", ns, 0, 0);
+        auto pipeline = ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mm", ns, 0, pm);
         const int64_t strips = (int64_t) Mb*n_units*n_part;
-        const int     max_sg = std::min(8, std::max(1, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)/32));
+        const int     max_sg = std::min(2, std::max(1, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)/32));
         while (2*ks <= max_sg && 2*ks <= Nb/4 && strips*ks < 4096) {
             ks *= 2;
         }
@@ -8126,8 +8126,9 @@ static void ggml_metal_trellis_mm_main(ggml_metal_op_t ctx, const ggml_tensor * 
                     ggml_metal_trellis_mv_smem(tl.rs, tl.ks), 32*tl.rs*tl.ks);
         }
     } else {
-        encode(ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mm", args.ns, 0, 0),
-                GGML_PAD((256 + tl.rs*tl.ks*args.ns*16)*sizeof(float), 16), 32*tl.rs*tl.ks);
+        const int sr_floats = tl.ks > 1 ? tl.rs*tl.ks*args.ns*16 : 0;
+        encode(ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mm", args.ns, 0, tl.pm),
+                GGML_PAD((256 + sr_floats)*sizeof(float), 16), 32*tl.rs*tl.ks);
     }
 }
 
