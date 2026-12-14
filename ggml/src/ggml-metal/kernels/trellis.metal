@@ -155,14 +155,14 @@ static inline uint trellis_win(uint hi, uint lo, uint o) {
 }
 
 // kind 0: the 8 weights of a lane from its 64-bit window A:B, state k at bit k*B0
-template <int B0, int LUT_STRIDE = 1>
+template <int B0>
 static inline void trellis_hash8(uint A, uint B, uint a0, uint a1, threadgroup const float * sl, thread float4 & wa, thread float4 & wb) {
     const uint M = (A << 16) | (B >> 16);
     float w[8];
     FOR_UNROLL (int k = 0; k < 8; ++k) {
         const int    t = k*B0;
         const ushort s = (ushort) (t <= 16 ? A >> (16 - t) : M >> (32 - t));
-        w[k] = sl[(((ushort) (s*(ushort) a0) >> 10) + ((ushort) (s*(ushort) a1) >> 10))*LUT_STRIDE];
+        w[k] = sl[((ushort) (s*(ushort) a0) >> 10) + ((ushort) (s*(ushort) a1) >> 10)];
     }
     wa = float4(w[0], w[1], w[2], w[3]);
     wb = float4(w[4], w[5], w[6], w[7]);
@@ -704,7 +704,7 @@ kernel void kernel_trellis_mm(
 #define TRELLIS_GS(b) ((float) g[colg ? (b) : (a + (b) <= Nb - 1 ? Mb + Nb - 1 - (a + (b)) : Mb + Nb - 2 - (a + (b)))]* \
         (args.n_rbs ? rbr[(16*(b))/gw] : 1.0f))
 
-    if ((PM & GGML_METAL_TRELLIS_PATH_VHASH) && active && kind == TRELLIS_KIND_VHASH) {
+    if ((PM & (GGML_METAL_TRELLIS_PATH_VHASH | GGML_METAL_TRELLIS_PATH_ANY)) && active && kind == TRELLIS_KIND_VHASH) {
         const int W32 = 2*bits;
         const int pb  = 2*lane*bits;
         const int j0  = pb >> 5;
@@ -1040,10 +1040,10 @@ kernel void kernel_trellis_mv(
 #define TRELLIS_HASH_EVAL(B0, A0, B0w, A1, B1w, A2, B2w, A3, B3w)                                      \
             {                                                                                          \
                 float4 wa, wb, wc, wd;                                                                 \
-                trellis_hash8<B0, 1>((A0), (B0w), a0, a1, sl, wa, wb);                                 \
+                trellis_hash8<B0>((A0), (B0w), a0, a1, sl, wa, wb);                                    \
                 TRELLIS_HASH8_T(B0, (A1), (B1w), wc, wd);                                              \
                 acc0 += (dot(wa, x0) + dot(wb, x1) + dot(wc, x2) + dot(wd, x3))*gt*(args.n_rbs ? rbr0[rc] : 1.0f); \
-                trellis_hash8<B0, 1>((A2), (B2w), a0, a1, sl, wa, wb);                                 \
+                trellis_hash8<B0>((A2), (B2w), a0, a1, sl, wa, wb);                                    \
                 TRELLIS_HASH8_T(B0, (A3), (B3w), wc, wd);                                              \
                 acc1 += (dot(wa, x0) + dot(wb, x1) + dot(wc, x2) + dot(wd, x3))*gt*(args.n_rbs ? rbr1[rc] : 1.0f); \
             }

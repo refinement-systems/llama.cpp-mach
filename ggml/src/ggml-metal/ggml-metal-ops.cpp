@@ -7957,7 +7957,37 @@ static int ggml_metal_trellis_paths_used(const ggml_tensor * desc) {
     return pm;
 }
 
+static int ggml_metal_trellis_est_gpu_cores(enum ggml_metal_device_id id) {
+    switch (id) {
+        case GGML_METAL_DEVICE_M1:
+        case GGML_METAL_DEVICE_M2:
+        case GGML_METAL_DEVICE_M3:
+        case GGML_METAL_DEVICE_M4:
+        case GGML_METAL_DEVICE_M5:
+        case GGML_METAL_DEVICE_A18_PRO:  return 8;
+        case GGML_METAL_DEVICE_M1_PRO:
+        case GGML_METAL_DEVICE_M2_PRO:
+        case GGML_METAL_DEVICE_M3_PRO:
+        case GGML_METAL_DEVICE_M4_PRO:
+        case GGML_METAL_DEVICE_M5_PRO:   return 16;
+        case GGML_METAL_DEVICE_M1_MAX:
+        case GGML_METAL_DEVICE_M2_MAX:
+        case GGML_METAL_DEVICE_M3_MAX:
+        case GGML_METAL_DEVICE_M4_MAX:
+        case GGML_METAL_DEVICE_M5_MAX:   return 32;
+        case GGML_METAL_DEVICE_M1_ULTRA:
+        case GGML_METAL_DEVICE_M2_ULTRA:
+        case GGML_METAL_DEVICE_M3_ULTRA:
+        case GGML_METAL_DEVICE_M5_ULTRA: return 64;
+        case GGML_METAL_DEVICE_GENERIC:  return 32;
+    }
+    return 8;
+}
+
 static ggml_metal_trellis_launch ggml_metal_trellis_mm_launch(ggml_metal_op_t ctx, const ggml_tensor * op) {
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+    const int64_t n_cores = ggml_metal_trellis_est_gpu_cores(props_dev->device_id);
+
     const ggml_tensor * desc  = op->src[1];
     const ggml_tensor * x     = op->src[6];
     const ggml_tensor * ids   = op->src[7];
@@ -8001,15 +8031,16 @@ static ggml_metal_trellis_launch ggml_metal_trellis_mm_launch(ggml_metal_op_t ct
             auto pipeline = ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mv", 0, 0, pm);
             max_th = std::min(max_th, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
         }
-        const int64_t strips = (int64_t) Mb*n_units*n_part;
-        const int     max_sg = std::min(2, std::max(1, max_th/32));
-        while (2*ks <= max_sg && 2*ks <= Nb/8 && strips*ks < 64) {
+        const int64_t strips    = (int64_t) Mb*n_units*n_part;
+        const int64_t mv_target = 8*n_cores;
+        const int     max_sg    = std::min(2, std::max(1, max_th/32));
+        while (2*ks <= max_sg && 2*ks <= Nb/8 && strips*ks < mv_target) {
             ks *= 2;
         }
         while (2*rs*ks <= max_sg && 2*rs <= Mb) {
             rs *= 2;
         }
-        while (2*rs*ks <= max_sg && 2*ks <= Nb && strips*ks < 64) {
+        while (2*rs*ks <= max_sg && 2*ks <= Nb && strips*ks < mv_target) {
             ks *= 2;
         }
         while (32*rs*ks > max_th || ggml_metal_trellis_mv_smem(rs, ks) > 32768) {
@@ -8022,10 +8053,12 @@ static ggml_metal_trellis_launch ggml_metal_trellis_mm_launch(ggml_metal_op_t ct
             }
         }
     } else {
+        GGML_ASSERT((uint64_t) n_slot*n_part*n <= UINT32_MAX);
         auto pipeline = ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mm", ns, 0, pm);
-        const int64_t strips = (int64_t) Mb*n_units*n_part;
-        const int     max_sg = std::min(2, std::max(1, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)/32));
-        while (2*ks <= max_sg && 2*ks <= Nb/4 && strips*ks < 4096) {
+        const int64_t strips    = (int64_t) Mb*n_units*n_part;
+        const int64_t mm_target = 512*n_cores;
+        const int     max_sg    = std::min(2, std::max(1, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)/32));
+        while (2*ks <= max_sg && 2*ks <= Nb/4 && strips*ks < mm_target) {
             ks *= 2;
         }
         while (2*rs*ks <= max_sg && 2*rs <= Mb) {
