@@ -273,13 +273,66 @@ static bool check_chained_pack_reader() {
     return report_reader("reader of a chained MUL_MAT+ADD sum", packed, after);
 }
 
+// verifies ggml_metal_device_supports_op validates mask presence, F32/I32 types, and exact shapes for indexed rel-bias FA
+static bool check_flash_attn_rel_bias_supports_op() {
+    ggml_metal_device_t dev = ggml_metal_device_get(0, 1);
+    if (!dev) {
+        std::printf("flash_attn_ext indexed rel-bias supports_op: no Metal device: FAIL\n");
+        return false;
+    }
+
+    auto make_op = [](ggml_context * ctx, ggml_tensor ** out_bias, ggml_tensor ** out_idxs) {
+        constexpr int64_t hs = 128, nb = 4, nh = 2, kv = 64, ns = 1, n_bins = 17;
+        ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh, ns);
+        ggml_tensor * k    = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs, kv, nh, ns);
+        ggml_tensor * v    = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs, kv, nh, ns);
+        ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, ns);
+        ggml_tensor * bias = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_bins, nh, nb * ns);
+        ggml_tensor * idxs = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, nb * ns);
+        ggml_tensor * op   = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f, 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_bias(op, bias, idxs);
+        *out_bias = bias;
+        *out_idxs = idxs;
+        return op;
+    };
+
+    ggml_context * ctx = graph_ctx();
+    ggml_tensor * bias = nullptr;
+    ggml_tensor * idxs = nullptr;
+    ggml_tensor * op = make_op(ctx, &bias, &idxs);
+
+    const bool ok_valid = ggml_metal_device_supports_op(dev, op);
+
+    ggml_tensor * saved_mask = op->src[3];
+    op->src[3] = nullptr;
+    const bool rej_null_mask = !ggml_metal_device_supports_op(dev, op);
+    op->src[3] = saved_mask;
+
+    bias->type = GGML_TYPE_I32;
+    const bool rej_bias_type = !ggml_metal_device_supports_op(dev, op);
+    bias->type = GGML_TYPE_F32;
+
+    idxs->type = GGML_TYPE_F32;
+    const bool rej_idxs_type = !ggml_metal_device_supports_op(dev, op);
+    idxs->type = GGML_TYPE_I32;
+
+    bias->ne[1] = 1;
+    const bool rej_bias_shape = !ggml_metal_device_supports_op(dev, op);
+    ggml_free(ctx);
+
+    const bool ok = ok_valid && rej_null_mask && rej_bias_type && rej_idxs_type && rej_bias_shape;
+    std::printf("flash_attn_ext indexed rel-bias supports_op: valid=%d null_mask=%d bias_type=%d idxs_type=%d bias_shape=%d (expected all 1): %s\n",
+                ok_valid, rej_null_mask, rej_bias_type, rej_idxs_type, rej_bias_shape, ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int main() {
     const std::vector<device_case> devices = {
         { "native simdgroup matrices",       true,  true },
         { "probed or no simdgroup matrices", false, true },
     };
     const int failures = run_pack_cases(devices) + (check_chained_pack_reader() ? 0 : 1) + run_row_independent_pack_cases() +
-        (check_encoder_skips_weight_residual() ? 0 : 1);
+        (check_encoder_skips_weight_residual() ? 0 : 1) + (check_flash_attn_rel_bias_supports_op() ? 0 : 1);
 
     return failures == 0 ? 0 : 1;
 }

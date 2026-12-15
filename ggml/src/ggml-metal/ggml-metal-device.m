@@ -2073,7 +2073,36 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_FLASH_ATTN_EXT:
             if (ggml_flash_attn_ext_has_bias(op)) {
-                return false;
+                if (!ggml_flash_attn_ext_bias_is_indexed(op) || op->src[3] == NULL) {
+                    return false;
+                }
+                const struct ggml_tensor * q         = op->src[0];
+                const struct ggml_tensor * mask      = op->src[3];
+                const struct ggml_tensor * kv_rows   = op->src[5];
+                const struct ggml_tensor * bias      = op->src[6];
+                const struct ggml_tensor * bias_idxs = op->src[7];
+                if (q->ne[1] != 0 && q->ne[3] > INT64_MAX / q->ne[1]) {
+                    return false;
+                }
+                const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : op->src[1]->ne[1];
+                const int64_t n_q_total = q->ne[1] * q->ne[3];
+
+                if (bias->type != GGML_TYPE_F32 || bias->nb[0] != sizeof(float) ||
+                    bias_idxs->type != GGML_TYPE_I32 || bias_idxs->nb[0] != sizeof(int32_t)) {
+                    return false;
+                }
+                if (mask->ne[0] != n_kv_cols || mask->ne[1] != q->ne[1] ||
+                    mask->ne[2] != 1 || mask->ne[3] != q->ne[3]) {
+                    return false;
+                }
+                if (bias->ne[0] <= 0 || bias->ne[1] != q->ne[2] ||
+                    bias->ne[2] != n_q_total || bias->ne[3] != 1) {
+                    return false;
+                }
+                if (bias_idxs->ne[0] != n_kv_cols || bias_idxs->ne[1] != n_q_total ||
+                    bias_idxs->ne[2] != 1 || bias_idxs->ne[3] != 1) {
+                    return false;
+                }
             }
             // K/V row lists (ggml_flash_attn_ext_rows): one list of cache rows per q slice
             if (op->src[5] != NULL) {
