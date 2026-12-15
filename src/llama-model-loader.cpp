@@ -1740,12 +1740,34 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
         }
     }
 
+    for (const auto & ex : excluded_ranges) {
+        if (ex.first == idx) {
+            other.push_back(ex.second);
+        }
+    }
+
     return sub_ranges(merge_ranges(std::move(own_ranges)), merge_ranges(std::move(other)));
 }
 
 void llama_model_loader::unmap_weight(const llama_tensor_weight & w) const {
     if (!use_mmap) { return; }
     mappings.at(w.idx)->unmap_fragment(w.offs, w.offs + ggml_nbytes(w.tensor));
+}
+
+void llama_model_loader::unmap_excluded_ranges() const {
+    if (!use_mmap || excluded_ranges.empty()) { return; }
+    for (uint32_t idx = 0; idx < mappings.size(); ++idx) {
+        mapping_ranges file_ex;
+        for (const auto & ex : excluded_ranges) {
+            if (ex.first == idx) {
+                file_ex.push_back(ex.second);
+            }
+        }
+        if (file_ex.empty()) { continue; }
+        for (const auto & r : merge_ranges(std::move(file_ex))) {
+            mappings.at(idx)->unmap_fragment(r.first, r.last);
+        }
+    }
 }
 
 const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, size_t offs, size_t size, void * buf) const {

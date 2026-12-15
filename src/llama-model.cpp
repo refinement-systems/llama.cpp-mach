@@ -2075,6 +2075,199 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
+    // Load-time lossless F32 -> BF16 weight compaction for zero-low-16 loop_ctrl and ffn_gate_inp weights:
+    // on mmap-backed buffer_from_host_ptr loads, excludes original FP32 pages from mapped device buffers via
+    // excluded_ranges (and unmaps merged spans when !use_mlock), halving weight RAM and decode DRAM traffic.
+    // Note: 1-token decode (ubatch == 1) is 0-ULP exact, while ubatch > 1 prefill routes to prec_f32 BF16 GEMMs.
+    {
+        const uint16_t one_probe = 1;
+        const bool host_is_le = (*(const uint8_t *) &one_probe) == 1;
+        if (host_is_le && ml.use_mmap && use_mmap_buffer && !ml.no_alloc && !ml.files.empty()) {
+            std::unordered_set<ggml_tensor *> gate_ptrs;
+            std::unordered_set<ggml_tensor *> arch_ptrs;
+            for (const auto & l : layers) {
+                if (l.ffn_gate_inp) {
+                    gate_ptrs.insert(l.ffn_gate_inp);
+                }
+            }
+            collect_arch_bf16_candidates(arch_ptrs);
+
+            auto dev_supports_bf16_mm = [](ggml_backend_dev_t dev) -> bool {
+                ggml_init_params tip = { /*.mem_size =*/ 8 * ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
+                ggml_context_ptr tctx(ggml_init(tip));
+                if (!tctx) {
+                    return false;
+                }
+                ggml_tensor * w = ggml_new_tensor_2d(tctx.get(), GGML_TYPE_BF16, 64, 64);
+                ggml_tensor * x1 = ggml_new_tensor_2d(tctx.get(), GGML_TYPE_F32, 64, 1);
+                ggml_tensor * x16 = ggml_new_tensor_2d(tctx.get(), GGML_TYPE_F32, 64, 16);
+                ggml_tensor * mv = ggml_mul_mat(tctx.get(), w, x1);
+                ggml_tensor * mm = ggml_mul_mat(tctx.get(), w, x16);
+                ggml_prec_set_acc(mv, GGML_PREC_F32);
+                ggml_prec_set_acc(mm, GGML_PREC_F32);
+                ggml_prec_set_src(mv, GGML_PREC_F32, 1);
+                ggml_prec_set_src(mm, GGML_PREC_F32, 1);
+                return ggml_backend_dev_supports_op(dev, mv) && ggml_backend_dev_supports_op(dev, mm);
+            };
+
+            struct bf16_cand {
+                ggml_tensor * old_t;
+                const llama_model_loader::llama_tensor_weight * w;
+                std::string name;
+            };
+            std::map<ggml_backend_buffer_type_t, std::vector<bf16_cand>> by_buft;
+            size_t total_f32_bytes = 0;
+
+            if (!gate_ptrs.empty() || !arch_ptrs.empty()) {
+                for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
+                    if (ctx_key.lazy) {
+                        continue;
+                    }
+                    // only Metal-backed contexts are eligible: CPU and other backends keep exact F32 weights
+                    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ctx_key.buft);
+                    if (!dev) {
+                        continue;
+                    }
+                    ggml_backend_dev_props props;
+                    ggml_backend_dev_get_props(dev, &props);
+                    const bool is_default_buft = ctx_key.buft == ggml_backend_dev_buffer_type(dev);
+                    if (!props.caps.buffer_from_host_ptr || !is_default_buft || !dev_supports_bf16_mm(dev)) {
+                        continue;
+                    }
+                    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                    const char * reg_name = reg ? ggml_backend_reg_name(reg) : "";
+                    // the zero-low-16 compaction relies on Metal's exact BF16 kernels; other backends keep F32 weights
+                    if (!reg_name || strcmp(reg_name, "MTL") != 0) {
+                        continue;
+                    }
+
+                    ggml_context * ctx = ctx_ptr.get();
+                    for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur != nullptr; cur = ggml_get_next_tensor(ctx, cur)) {
+                        const bool is_gate = gate_ptrs.count(cur) > 0;
+                        const bool is_arch = arch_ptrs.count(cur) > 0;
+                        if ((!is_gate && !is_arch) || cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur)) {
+                            continue;
+                        }
+                        const auto * w = ml.get_weight(ggml_get_name(cur));
+                        if (!w || w->tensor->type != GGML_TYPE_F32) {
+                            continue;
+                        }
+                        const size_t n_bytes = ggml_nbytes(cur);
+                        const void * data = ml.load_data_range(*w, 0, n_bytes, nullptr);
+                        if (!data || ((uintptr_t) data % alignof(uint32_t)) != 0) {
+                            continue;
+                        }
+                        const uint32_t * u32 = (const uint32_t *) data;
+                        const int64_t n_elem = ggml_nelements(cur);
+                        uint32_t low_or = 0;
+                        for (int64_t i = 0; i < n_elem; ++i) {
+                            low_or |= u32[i];
+                        }
+                        if ((low_or & 0xFFFFu) == 0u) {
+                            by_buft[ctx_key.buft].push_back({ cur, w, ggml_get_name(cur) });
+                            total_f32_bytes += n_bytes;
+                        }
+                    }
+                }
+            }
+
+            if (!by_buft.empty()) {
+                std::unordered_map<ggml_tensor *, ggml_tensor *> remap;
+                std::vector<uint16_t> bf16_scratch;
+                size_t n_converted = 0;
+
+                for (auto & [buft, cands] : by_buft) {
+                    ggml_init_params ip = {
+                        /*.mem_size   =*/ ggml_tensor_overhead() * cands.size(),
+                        /*.mem_buffer =*/ nullptr,
+                        /*.no_alloc   =*/ true,
+                    };
+                    ggml_context_ptr bf16_ctx(ggml_init(ip));
+                    if (!bf16_ctx) {
+                        throw std::runtime_error(format("%s: failed to create bf16 context", __func__));
+                    }
+                    std::vector<ggml_tensor *> new_ts;
+                    new_ts.reserve(cands.size());
+                    for (const auto & c : cands) {
+                        ggml_tensor * nt = ggml_new_tensor_4d(bf16_ctx.get(), GGML_TYPE_BF16,
+                            c.old_t->ne[0], c.old_t->ne[1], c.old_t->ne[2], c.old_t->ne[3]);
+                        ggml_set_name(nt, c.name.c_str());
+                        new_ts.push_back(nt);
+                    }
+                    ggml_backend_buffer_ptr bf16_buf(ggml_backend_alloc_ctx_tensors_from_buft(bf16_ctx.get(), buft));
+                    if (!bf16_buf) {
+                        throw std::runtime_error(format("%s: failed to allocate bf16 buffer", __func__));
+                    }
+                    ggml_backend_buffer_set_usage(bf16_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+                    for (size_t i = 0; i < cands.size(); ++i) {
+                        const auto & c = cands[i];
+                        const size_t n_bytes = ggml_nbytes(c.old_t);
+                        const int64_t n_elem = ggml_nelements(c.old_t);
+                        const void * data = ml.load_data_range(*c.w, 0, n_bytes, nullptr);
+                        GGML_ASSERT(data && ((uintptr_t) data % alignof(uint32_t)) == 0);
+                        const uint32_t * u32 = (const uint32_t *) data;
+                        bf16_scratch.resize((size_t) n_elem);
+                        for (int64_t j = 0; j < n_elem; ++j) {
+                            bf16_scratch[(size_t) j] = (uint16_t) (u32[j] >> 16);
+                        }
+                        ggml_backend_tensor_set(new_ts[i], bf16_scratch.data(), 0, (size_t) n_elem * sizeof(uint16_t));
+
+                        ml.excluded_ranges.push_back({ c.w->idx, { c.w->offs, c.w->offs + n_bytes } });
+                        c.old_t->name[0] = '\0';
+                        ml.size_done += n_bytes;
+                        prec_policy.set_src1(new_ts[i], GGML_PREC_F32);
+                        prec_policy.set_acc(new_ts[i], GGML_PREC_F32);
+                        remap[c.old_t] = new_ts[i];
+                        n_converted++;
+                    }
+
+                    if (use_mlock && ggml_backend_buffer_is_host(bf16_buf.get())) {
+                        pimpl->mlock_bufs.emplace_back(new llama_mlock);
+                        auto & mlock_buf = pimpl->mlock_bufs.back();
+                        mlock_buf->init   (ggml_backend_buffer_get_base(bf16_buf.get()));
+                        mlock_buf->grow_to(ggml_backend_buffer_get_size(bf16_buf.get()));
+                    }
+
+                    std::vector<ggml_backend_buffer_ptr> bufs;
+                    bufs.emplace_back(std::move(bf16_buf));
+                    pimpl->ctxs_bufs.emplace_back(std::move(bf16_ctx), std::move(bufs));
+                }
+
+                // Skip munmap punching when use_mlock is enabled so lmlock->grow_to does not hit unmapped holes (ENOMEM)
+                if (!use_mlock) {
+                    ml.unmap_excluded_ranges();
+                }
+
+                for (auto & l : layers) {
+                    auto it = remap.find(l.ffn_gate_inp);
+                    if (it != remap.end()) {
+                        l.ffn_gate_inp = it->second;
+                    }
+                }
+                remap_arch_tensors(remap);
+                for (auto & [_, tptr] : tensors_by_name) {
+                    auto it = remap.find(tptr);
+                    if (it != remap.end()) {
+                        tptr = it->second;
+                    }
+                }
+                for (auto * smap : { &w_scales.scale, &w_scales.input_scale }) {
+                    for (const auto & [old_t, new_t] : remap) {
+                        auto sit = smap->find(old_t);
+                        if (sit != smap->end()) {
+                            ggml_tensor * s = sit->second;
+                            smap->erase(sit);
+                            (*smap)[new_t] = s;
+                        }
+                    }
+                }
+                LLAMA_LOG_INFO("%s: losslessly converted %zu zero-low-16 F32 tensors to BF16 (%.2f MiB -> %.2f MiB)\n",
+                    __func__, n_converted, total_f32_bytes / (1024.0 * 1024.0), (total_f32_bytes / 2.0) / (1024.0 * 1024.0));
+            }
+        }
+    }
+
     // create the backend buffers
     // note: the buffers are owned by pimpl->ctxs_bufs, this is a raw-pointer view used to load the data
     std::vector<std::pair<ggml_context *, std::vector<ggml_backend_buffer_t>>> ctx_bufs;
