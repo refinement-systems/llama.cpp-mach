@@ -12924,6 +12924,7 @@ struct test_trellis_mm : public test_case {
     const int64_t n_rbs;    // 0: no row-group scales
     const bool    colg;     // column gammas instead of wave gammas
     const bool    io;       // input and output scales
+    const bool    shared_su;
     const bool    unaligned_off;
 
     ggml_tensor * x_in   = nullptr;  // the input to use instead of a new one (test_trellis_group)
@@ -12951,6 +12952,9 @@ struct test_trellis_mm : public test_case {
 
     std::pair<int, int> cfg_of(int64_t im) const {
         const auto c = cfgs();
+        if (cfg == -2) {
+            return im == 0 ? c[3] : c[8]; // 1 rotated HASH B=4 + rest NVFP4 (exercises any_rot == false in comb_sv)
+        }
         return cfg < 0 ? c[im % 14] : c[cfg];
     }
 
@@ -12965,7 +12969,7 @@ struct test_trellis_mm : public test_case {
 
     std::string vars() override {
         return VARS_TO_STR13(m, n, n_part, n_exp, n_used, n_tokens, shared_x, rot_in, rot_out, cfg, n_rbs, colg, io) +
-               (unaligned_off ? ",unaligned_off=1" : "");
+               (shared_su ? ",shared_su=1" : "") + (unaligned_off ? ",unaligned_off=1" : "");
     }
 
     double max_nmse_err() override {
@@ -13001,9 +13005,10 @@ struct test_trellis_mm : public test_case {
 
     test_trellis_mm(int64_t m = 64, int64_t n = 96, int64_t n_part = 1, int64_t n_exp = 0, int64_t n_used = 1,
             int64_t n_tokens = 3, bool shared_x = true, int rot_in = 96, int rot_out = 64, int cfg = -1,
-            int64_t n_rbs = 0, bool colg = false, bool io = false, bool unaligned_off = false)
+            int64_t n_rbs = 0, bool colg = false, bool io = false, bool shared_su = false, bool unaligned_off = false)
         : m(m), n(n), n_part(n_part), n_exp(n_exp), n_used(n_used), n_tokens(n_tokens), shared_x(shared_x),
-          rot_in(rot_in), rot_out(rot_out), cfg(cfg), n_rbs(n_rbs), colg(colg), io(io), unaligned_off(unaligned_off) {}
+          rot_in(rot_in), rot_out(rot_out), cfg(cfg), n_rbs(n_rbs), colg(colg), io(io),
+          shared_su(shared_su), unaligned_off(unaligned_off) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t words = total_words();
@@ -13100,6 +13105,12 @@ struct test_trellis_mm : public test_case {
                 std::vector<uint8_t> data(ggml_nelements(t));
                 for (auto & b : data) {
                     b = (uint8_t) gen();
+                }
+                if (shared_su) {
+                    const size_t im_stride = (size_t) (n/8 + m/8);
+                    for (int64_t im = 1; im < n_mat(); ++im) {
+                        memcpy(data.data() + im*im_stride, data.data(), im_stride);
+                    }
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size());
             } else if (strcmp(t->name, "ids") == 0) {
@@ -13433,12 +13444,20 @@ struct test_trellis_moe_epi : public test_trellis_mm {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR9(m, n, n_exp, n_used, rot_in, rot_out, cfg, mode, conv);
+        return VARS_TO_STR9(m, n, n_exp, n_used, rot_in, rot_out, cfg, mode, conv) +
+               (n_tokens > 1 ? ",nt=" + std::to_string(n_tokens) : "") +
+               (!io ? ",io=0" : "") + (shared_su ? ",shared_sv=1" : "");
     }
 
-    test_trellis_moe_epi(int mode, int64_t n_exp, int64_t n_used, int cfg, int conv = 0)
-        : test_trellis_mm(mode == 0 ? 1152 : 2304, mode == 0 ? 2304 : 1152, mode == 0 ? 2 : 1, n_exp, n_used, 1, mode == 0,
-              mode == 0 ? 768 : 384, mode == 0 ? 384 : 768, cfg, 0, false, true),
+    test_trellis_moe_epi(int mode, int64_t n_exp, int64_t n_used, int cfg, int conv = 0, int64_t nt = 1,
+            bool with_io = true, bool shared_signs = false, int rot_out_ov = 0)
+        : test_trellis_mm(
+              rot_out_ov == 320 ? 640 : (mode == 0 ? 1152 : 2304),
+              rot_out_ov == 320 ? 640 : (mode == 0 ? 2304 : 1152),
+              mode == 0 ? 2 : 1, n_exp, n_used, nt, mode == 0,
+              rot_out_ov == 320 ? 320 : (mode == 0 ? 768 : 384),
+              rot_out_ov ? rot_out_ov : (mode == 0 ? 384 : 768),
+              cfg, 0, false, with_io, shared_signs),
           mode(mode), conv(conv) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -13465,8 +13484,8 @@ struct test_trellis_moe_epi : public test_trellis_mm {
         if (mode == 0) {
             const float beta = 4.0f;
             const float lb   = 25.0f;
-            ggml_tensor * g   = ggml_view_3d(ctx, cur, m, n_used, 1, cur->nb[1], cur->nb[2], 0);
-            ggml_tensor * u   = ggml_view_3d(ctx, cur, m, n_used, 1, cur->nb[1], cur->nb[2], m*cur->nb[0]);
+            ggml_tensor * g   = ggml_view_3d(ctx, cur, m, n_used, n_tokens, cur->nb[1], cur->nb[2], 0);
+            ggml_tensor * u   = ggml_view_3d(ctx, cur, m, n_used, n_tokens, cur->nb[1], cur->nb[2], m*cur->nb[0]);
             ggml_tensor * act = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, g, 1.0f/beta)), beta);
             act = ggml_mul(ctx, act, ggml_sigmoid(ctx, g));
             u   = ggml_scale_bias(ctx, ggml_tanh(ctx, ggml_scale_bias(ctx, u, 1.0f/lb, 0.25f)), lb, -0.5f);
@@ -13476,12 +13495,12 @@ struct test_trellis_moe_epi : public test_trellis_mm {
             return cur;
         }
 
-        ggml_tensor * ew = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, 1);
+        ggml_tensor * ew = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_tokens);
         ggml_set_name(ew, "ew");
         ggml_tensor * experts = ggml_mul(ctx, cur, ew);
         std::vector<ggml_tensor *> views(n_used);
         for (int64_t i = 0; i < n_used; ++i) {
-            views[i] = ggml_view_2d(ctx, experts, m, 1, experts->nb[2], i*experts->nb[1]);
+            views[i] = ggml_view_2d(ctx, experts, m, n_tokens, experts->nb[2], i*experts->nb[1]);
             ggml_build_forward_expand(gf, views[i]);
         }
         ggml_tensor * sum = views[0];
@@ -14753,6 +14772,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_trellis_moe_epi(1, 9, 4, -1, 1));
     test_cases.emplace_back(new test_trellis_moe_epi(1, 5, 2, -1, 1));
+    // Batched n_tokens=16 EPI_SITU and shared-sv pre-FWHT EPI_COMB (mixed HASH+VHASH+NVFP4, any_rot==false tokens, all-NVFP4 fallback, p2=32/16, radix=20) + T=1 24-TG split
+    test_cases.emplace_back(new test_trellis_moe_epi(0, 18, 8, -1, 0, 16, false, true));
+    test_cases.emplace_back(new test_trellis_moe_epi(1, 18, 8, -1, 0, 16, false, true));
+    test_cases.emplace_back(new test_trellis_moe_epi(1, 18, 8, -1, 0, 16, false, false));
+    test_cases.emplace_back(new test_trellis_moe_epi(1,  6, 2, -2, 0, 16, false, true));        // any_rot == false tokens while sv_idx >= 0
+    test_cases.emplace_back(new test_trellis_moe_epi(1,  9, 4,  8, 0, 16, false, true));        // all-NVFP4 desc (sv_idx == -1 fallback)
+    test_cases.emplace_back(new test_trellis_moe_epi(1,  9, 4, -1, 0, 16, false, true, 384));   // radix = 12, p2 = 32
+    test_cases.emplace_back(new test_trellis_moe_epi(1,  9, 4, -1, 0, 16, false, true,  16));   // radix = 1,  p2 = 16
+    test_cases.emplace_back(new test_trellis_moe_epi(1,  9, 4, -1, 0, 16, false, true, 320));   // radix = 20, p2 = 16
+    test_cases.emplace_back(new test_trellis_moe_epi(1, 18, 8, -1, 1,  1, false, true));
     test_cases.emplace_back(new test_trellis_mm(96, 192, 2, 9, 4, 3, true, 192, 96, -1, 0, false, true));
     test_cases.emplace_back(new test_trellis_mm(80, 96, 1, 0, 1, 70, true, 96, 16, -1, 0, false, true));
     // rotation block shapes: radix 12 with two values per thread, radix 20, plain powers of two with many values per thread
@@ -14829,11 +14858,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_trellis_mm(64, 96, 1, 0, 1, 33, true, 96, 64,  3, 0, true));
     test_cases.emplace_back(new test_trellis_mm(64, 96, 1, 0, 1, 33, true, 96, 64,  1, 3, true));
     test_cases.emplace_back(new test_trellis_mm(96, 96, 1, 9, 4, 30, false, 96, 96, -3, 0, false));
+    // SHARED_XR (uniform su across non-NVFP4 experts/parts, mv and mm_mma) + non-16B HASH & odd-d[2] NVFP4 offsets
+    test_cases.emplace_back(new test_trellis_mm(1152, 2304, 2, 18, 8,  1, true, 768, 384,  3, 0, false, false, true));
+    test_cases.emplace_back(new test_trellis_mm(1152, 2304, 2, 18, 8,  4, true, 768, 384,  3, 0, false, false, true));
+    test_cases.emplace_back(new test_trellis_mm(1152, 2304, 2, 18, 8, 12, true, 768, 384, 10, 0, false, false, true));
+    test_cases.emplace_back(new test_trellis_mm(1152, 2304, 2, 18, 8, 40, true, 768, 384, 10, 0, false, false, true));
     // non-16B HASH and odd-d[2] NVFP4 offsets (mv, mm, and mm_mma n_tokens=40)
     for (int64_t nt : { 1, 4, 40 }) {
-        test_cases.emplace_back(new test_trellis_mm(48, 48, 2, 9, 4, nt, true, 48, 48, -1, 0, false, false, true));
-        test_cases.emplace_back(new test_trellis_mm(64, 96, 1, 0, 1, nt, true, 96, 64,  3, 0, false, false, true));
-        test_cases.emplace_back(new test_trellis_mm(64, 96, 1, 0, 1, nt, true, 96, 64,  8, 0, false, false, true));
+        test_cases.emplace_back(new test_trellis_mm(48, 48, 2, 9, 4, nt, true, 48, 48, -1, 0, false, false, false, true));
+        test_cases.emplace_back(new test_trellis_mm(64, 96, 1, 0, 1, nt, true, 96, 64,  3, 0, false, false, false, true));
+        test_cases.emplace_back(new test_trellis_mm(64, 96, 1, 0, 1, nt, true, 96, 64,  8, 0, false, false, false, true));
     }
     test_cases.emplace_back(new test_trellis_get_rows());
     test_cases.emplace_back(new test_trellis_get_rows(2304, 256, 37, 1));

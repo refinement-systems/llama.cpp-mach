@@ -131,6 +131,7 @@ typedef struct ggml_metal_trellis_epi {
     float   rscale;
     float   rbias;
     int     ew_s1;
+    int     ew_s2;
     float   ss[4];                    // situ: SCALE params of the gate and up chains
     float   sb[4];
 } ggml_metal_trellis_epi;
