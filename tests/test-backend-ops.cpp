@@ -14742,6 +14742,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_loop_ctrl_group(2304, 64, 3, 3, true, 4));
     test_cases.emplace_back(new test_loop_ctrl_group(2304, 64, 3, 1, true, 4));
     test_cases.emplace_back(new test_loop_ctrl_group(2304, 64, 1, 0, true, 4));
+    test_cases.emplace_back(new test_loop_ctrl_group(2304, 64, 3, 3, true, 16));
+    test_cases.emplace_back(new test_loop_ctrl_group(2304, 64, 1, 0, true, 16));
+    test_cases.emplace_back(new test_loop_ctrl(2304, 64, 16, 2));
     // n = 257: the last pass of the down kernel and the last block of the up kernel are partial
     test_cases.emplace_back(new test_loop_ctrl(257, 40, 3));
     for (int views : { 1, 2 }) {

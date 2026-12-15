@@ -1841,6 +1841,121 @@ kernel void kernel_loop_ctrl_up(
     }
 }
 
+// batched (T >= 2) loop_ctrl pre: strided dual RMSNorm + concat into contiguous [2*n, T] gate_in
+kernel void kernel_loop_ctrl_batched_pre(
+        constant ggml_metal_kargs_loop_ctrl_batched & args,
+        device const float * cur,
+        device const float * msg,
+        device       float * gate,
+        threadgroup  float * shm [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tid  [[thread_index_in_threadgroup]],
+        ushort3 ntg3 [[threads_per_threadgroup]]) {
+    const ushort nth  = ntg3.x;
+    const ushort lane = tid & 31;
+    const ushort sg   = tid >> 5;
+    const ushort nsg  = nth >> 5;
+    const int    n    = args.n;
+    const int    t    = (int) tgpig.x;
+
+    device const float * cp = cur  + (int64_t) t*args.ct;
+    device const float * mp = msg  + (int64_t) t*args.mt;
+    device       float * go = gate + (int64_t) t*2*n;
+
+    float sc = 0.0f;
+    float sm = 0.0f;
+    for (int i = tid; i < n; i += nth) {
+        const float c = cp[(int64_t) i*args.cs];
+        const float m = mp[(int64_t) i*args.ms];
+        sc += c*c;
+        sm += m*m;
+    }
+    sc = simd_sum(sc);
+    sm = simd_sum(sm);
+    if (lane == 0) {
+        shm[sg]     = sc;
+        shm[8 + sg] = sm;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float tc = 0.0f;
+    float tm = 0.0f;
+    for (int s = 0; s < nsg; ++s) {
+        tc += shm[s];
+        tm += shm[8 + s];
+    }
+    const float ic = rsqrt(tc/n + args.eps);
+    const float im = rsqrt(tm/n + args.eps);
+
+    for (int i = tid; i < n; i += nth) {
+        go[i]     = cp[(int64_t) i*args.cs]*ic;
+        go[n + i] = mp[(int64_t) i*args.ms]*im;
+    }
+}
+
+// batched (T >= 2) loop_ctrl post: (cur - tanh(f_raw)*cur) + tanh(g_raw)*msg -> dst
+kernel void kernel_loop_ctrl_batched_post(
+        constant ggml_metal_kargs_loop_ctrl_batched & args,
+        device const float * cur,
+        device const float * msg,
+        device const float * f_raw,
+        device const float * g_raw,
+        device       float * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tid  [[thread_index_in_threadgroup]],
+        ushort3 ntg3 [[threads_per_threadgroup]]) {
+    const int i = (int) tgpig.x*ntg3.x + tid;
+    const int t = (int) tgpig.y;
+    const int n = args.n;
+    if (i >= n) {
+        return;
+    }
+    const int64_t idx = (int64_t) t*n + i;
+    const float c = cur[(int64_t) t*args.ct + (int64_t) i*args.cs];
+    const float m = msg[(int64_t) t*args.mt + (int64_t) i*args.ms];
+    const float f = precise::tanh(f_raw[idx]);
+    const float g = precise::tanh(g_raw[idx]);
+    dst[idx] = (c - f*c) + g*m;
+}
+
+kernel void kernel_loop_ctrl_batched_post_f(
+        constant ggml_metal_kargs_loop_ctrl_batched & args,
+        device const float * cur,
+        device const float * f_raw,
+        device       float * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tid  [[thread_index_in_threadgroup]],
+        ushort3 ntg3 [[threads_per_threadgroup]]) {
+    const int i = (int) tgpig.x*ntg3.x + tid;
+    const int t = (int) tgpig.y;
+    const int n = args.n;
+    if (i >= n) {
+        return;
+    }
+    const int64_t idx = (int64_t) t*n + i;
+    const float c = cur[(int64_t) t*args.ct + (int64_t) i*args.cs];
+    dst[idx] = c - precise::tanh(f_raw[idx])*c;
+}
+
+kernel void kernel_loop_ctrl_batched_post_g(
+        constant ggml_metal_kargs_loop_ctrl_batched & args,
+        device const float * msg,
+        device const float * g_raw,
+        device       float * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tid  [[thread_index_in_threadgroup]],
+        ushort3 ntg3 [[threads_per_threadgroup]]) {
+    const int i = (int) tgpig.x*ntg3.x + tid;
+    const int t = (int) tgpig.y;
+    const int n = args.n;
+    if (i >= n) {
+        return;
+    }
+    const int64_t idx = (int64_t) t*n + i;
+    const float m = msg[(int64_t) t*args.mt + (int64_t) i*args.ms];
+    dst[idx] += precise::tanh(g_raw[idx])*m;
+}
+
 // single-TG-per-token fused depth_mix for all n_tokens >= 1 (eliminates transpose copy on prefill and 284->120 decode dispatches)
 // FC_trellis_epi: bit 0 = norm, bit 1 = tail (post-RMSNorm * w)
 kernel void kernel_depth_mix(
