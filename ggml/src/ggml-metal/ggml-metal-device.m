@@ -1324,6 +1324,33 @@ const char * ggml_metal_device_id_token(enum ggml_metal_device_id id) {
     return "GGML_METAL_DEVICE_GENERIC";
 }
 
+int ggml_metal_device_est_gpu_cores(enum ggml_metal_device_id id) {
+    switch (id) {
+        case GGML_METAL_DEVICE_M1:
+        case GGML_METAL_DEVICE_M2:
+        case GGML_METAL_DEVICE_M3:
+        case GGML_METAL_DEVICE_M4:
+        case GGML_METAL_DEVICE_M5:
+        case GGML_METAL_DEVICE_A18_PRO:  return 8;
+        case GGML_METAL_DEVICE_M1_PRO:
+        case GGML_METAL_DEVICE_M2_PRO:
+        case GGML_METAL_DEVICE_M3_PRO:
+        case GGML_METAL_DEVICE_M4_PRO:
+        case GGML_METAL_DEVICE_M5_PRO:   return 16;
+        case GGML_METAL_DEVICE_M1_MAX:
+        case GGML_METAL_DEVICE_M2_MAX:
+        case GGML_METAL_DEVICE_M3_MAX:
+        case GGML_METAL_DEVICE_M4_MAX:
+        case GGML_METAL_DEVICE_M5_MAX:   return 32;
+        case GGML_METAL_DEVICE_M1_ULTRA:
+        case GGML_METAL_DEVICE_M2_ULTRA:
+        case GGML_METAL_DEVICE_M3_ULTRA:
+        case GGML_METAL_DEVICE_M5_ULTRA: return 64;
+        case GGML_METAL_DEVICE_GENERIC:  return 8;
+    }
+    return 8;
+}
+
 static bool ggml_metal_has_tensor(id<MTLDevice> device) {
     if (![device supportsFamily:MTLGPUFamilyMetal4_GGML]) {
         return false;
