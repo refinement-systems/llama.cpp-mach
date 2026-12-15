@@ -1301,8 +1301,14 @@ static enum ggml_metal_device_id ggml_metal_device_id_parse(const char * name) {
     }
     const char * suffix = name + sizeof(prefix) - 1;
 
+    static const char gpu_suffix[] = " GPU";
+    const size_t n_suffix = strlen(suffix);
+    const size_t n_gpu    = sizeof(gpu_suffix) - 1;
+    const size_t len      = n_suffix >= n_gpu && strncmp(suffix + n_suffix - n_gpu, gpu_suffix, n_gpu) == 0
+                          ? n_suffix - n_gpu : n_suffix;
+
     for (size_t i = 0; i < sizeof(k_metal_devices)/sizeof(k_metal_devices[0]); ++i) {
-        if (strcmp(suffix, k_metal_devices[i].name) == 0) {
+        if (strlen(k_metal_devices[i].name) == len && strncmp(suffix, k_metal_devices[i].name, len) == 0) {
             return k_metal_devices[i].id;
         }
     }

@@ -94,13 +94,33 @@ struct ggml_metal_op {
         return idxs[i];
     }
 
+    // the raw graph index one past the last node of this command buffer
+    int raw_end() const {
+        return idx_end;
+    }
+
+    // the number of encoded nodes spanned by a fusion of n_raw raw nodes that starts at idx; a fusion must not cross
+    // the end of the command buffer
+    int count_raw_span(int idx, int n_raw) const {
+        assert(idx >= 0 && idx < n_nodes());
+        if (node_raw(idx) + n_raw > idx_end) {
+            GGML_ABORT("fusion crossed command-buffer boundary");
+        }
+        int n = 0;
+        const int raw_last = node_raw(idx) + n_raw;
+        while (idx + n < n_nodes() && node_raw(idx + n) < raw_last) {
+            n++;
+        }
+        return n;
+    }
+
     // consult the fusion table for the longest pattern starting at i0
     // returns the matching pattern (nullptr if no fusion) and sets *n_out to the number of nodes
     const ggml_metal_fusion * can_fuse(int i0, enum ggml_metal_fusion_mode mode, int * n_out) const {
         assert(use_fusion());
         assert(i0 >= 0 && i0 < n_nodes());
 
-        return ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), i0, mode, n_out);
+        return ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), i0, raw_end(), mode, n_out);
     }
 
     // whether to attempt fusion; the toggle lives in the shared fusion debugging context owned
@@ -283,24 +303,20 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     }
 
     // a bias table that the attention after it computes itself: nothing runs and nothing is read or written
-    if (node->op == GGML_OP_PAD && ctx->use_fusion() && ggml_metal_rel_bias_match(ctx->graph(), ctx->node_raw(idx), GGML_METAL_FUSION_FULL)) {
-        int n = 1;
-        while (idx + n < ctx->n_nodes() && ctx->node_raw(idx + n) < ctx->node_raw(idx) + 3) {
-            n++;
+    if (node->op == GGML_OP_PAD && ctx->use_fusion()) {
+        if (ggml_metal_rel_bias_match(ctx->graph(), ctx->node_raw(idx), ctx->raw_end(), GGML_METAL_FUSION_FULL)) {
+            const int n = ctx->count_raw_span(idx, 3);
+            ctx->count_fusions(GGML_METAL_FUSION_REL_BIAS);
+            return n;
         }
-        ctx->count_fusions(GGML_METAL_FUSION_REL_BIAS);
-        return n;
     }
 
     // a gate that the matmul after it applies to its input: nothing runs and nothing is read or written
     if (node->op == GGML_OP_UNARY && ctx->use_fusion()) {
         const ggml_tensor * a;
         const ggml_tensor * b;
-        if (ggml_metal_trellis_gate_in_at(ctx->graph(), ctx->node_raw(idx), &a, &b) >= 0) {
-            int n = 1;
-            while (idx + n < ctx->n_nodes() && ctx->node_raw(idx + n) < ctx->node_raw(idx) + 2) {
-                n++;
-            }
+        if (ggml_metal_trellis_gate_in_at(ctx->graph(), ctx->node_raw(idx), ctx->raw_end(), &a, &b) >= 0) {
+            const int n = ctx->count_raw_span(idx, 2);
             ctx->count_fusions(GGML_METAL_FUSION_GATE_IN);
             return n;
         }
@@ -713,17 +729,15 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
 static int ggml_metal_op_loop_ctrl(ggml_metal_op_t ctx, int idx) {
     ggml_metal_loop_ctrl lcs[GGML_METAL_LOOP_CTRL_MAX];
     int n_raw = 0;
-    const int n_ctrl = ctx->use_fusion() ? ggml_metal_loop_ctrl_group_match(ctx->graph(), ctx->node_raw(idx), GGML_METAL_FUSION_FULL, lcs, &n_raw) : 0;
+    const int n_ctrl = ctx->use_fusion() ? ggml_metal_loop_ctrl_group_match(ctx->graph(), ctx->node_raw(idx), ctx->raw_end(),
+            GGML_METAL_FUSION_FULL, lcs, &n_raw) : 0;
     if (n_ctrl == 0) {
         return 0;
     }
     for (int k = 0; k < n_ctrl; ++k) {
         ctx->count_fusions(GGML_METAL_FUSION_LOOP_CTRL);
     }
-    int n_fuse = 1;
-    while (idx + n_fuse < ctx->n_nodes() && ctx->node_raw(idx + n_fuse) < ctx->node_raw(idx) + n_raw) {
-        n_fuse++;
-    }
+    const int n_fuse = ctx->count_raw_span(idx, n_raw);
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
@@ -778,13 +792,10 @@ static int ggml_metal_op_loop_ctrl(ggml_metal_op_t ctx, int idx) {
 // one-token attention with a relative position bias (ggml_metal_rel_attn_match), 0 if there is none at idx
 static int ggml_metal_op_rel_attn(ggml_metal_op_t ctx, int idx) {
     ggml_metal_rel_attn ra;
-    if (!ctx->use_fusion() || !ggml_metal_rel_attn_match(ctx->graph(), ctx->node_raw(idx), GGML_METAL_FUSION_FULL, &ra)) {
+    if (!ctx->use_fusion() || !ggml_metal_rel_attn_match(ctx->graph(), ctx->node_raw(idx), ctx->raw_end(), GGML_METAL_FUSION_FULL, &ra)) {
         return 0;
     }
-    int n_fuse = 1;
-    while (idx + n_fuse < ctx->n_nodes() && ctx->node_raw(idx + n_fuse) < ctx->node_raw(idx) + ra.n_raw) {
-        n_fuse++;
-    }
+    const int n_fuse = ctx->count_raw_span(idx, ra.n_raw);
     ctx->count_fusions(GGML_METAL_FUSION_REL_ATTN);
 
     ggml_metal_library_t lib = ctx->lib;
@@ -874,13 +885,11 @@ static int ggml_metal_op_rel_attn(ggml_metal_op_t ctx, int idx) {
 // a depth mix of Inkling 2 at one token (ggml_metal_depth_mix_match), 0 if there is none at idx
 static int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
     ggml_metal_depth_mix dm;
-    if (!ctx->use_fusion() || !ggml_metal_depth_mix_match(ctx->graph(), ctx->node_raw(idx), GGML_METAL_FUSION_FULL, &dm)) {
+    if (!ctx->use_fusion() || !ggml_metal_depth_mix_match(ctx->graph(), ctx->node_raw(idx), ctx->raw_end(),
+            GGML_METAL_FUSION_FULL, &dm)) {
         return 0;
     }
-    int n_fuse = 1;
-    while (idx + n_fuse < ctx->n_nodes() && ctx->node_raw(idx + n_fuse) < ctx->node_raw(idx) + dm.n_raw) {
-        n_fuse++;
-    }
+    const int n_fuse = ctx->count_raw_span(idx, dm.n_raw);
     ctx->count_fusions(GGML_METAL_FUSION_DEPTH_MIX);
 
     ggml_metal_kargs_depth_mix args = {
@@ -7919,10 +7928,17 @@ static size_t ggml_metal_trellis_mv_smem(int nbd, int tpb) {
 
 static const int ggml_metal_trellis_paths[3] = { GGML_METAL_TRELLIS_PATH_HASH, GGML_METAL_TRELLIS_PATH_VHASH, GGML_METAL_TRELLIS_PATH_ANY };
 
+static bool ggml_metal_trellis_host_readable(const ggml_tensor * t) {
+    if (!t || !t->data || t->op != GGML_OP_NONE || (t->view_src && t->view_src->op != GGML_OP_NONE)) {
+        return false;
+    }
+    ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+    return buf && ggml_backend_buffer_is_metal(buf) && ggml_metal_buffer_is_shared((ggml_metal_buffer_t) buf->context);
+}
+
 // the decode paths of the matrices of desc, every path when the host cannot read it
 static int ggml_metal_trellis_paths_used(const ggml_tensor * desc) {
-    ggml_backend_buffer_t buf = desc->view_src ? desc->view_src->buffer : desc->buffer;
-    if (!buf || !desc->data || !ggml_metal_buffer_is_shared((ggml_metal_buffer_t) buf->context)) {
+    if (!ggml_metal_trellis_host_readable(desc)) {
         return GGML_METAL_TRELLIS_PATH_HASH | GGML_METAL_TRELLIS_PATH_VHASH | GGML_METAL_TRELLIS_PATH_ANY;
     }
     int pm = 0;
@@ -8127,10 +8143,8 @@ int ggml_metal_op_trellis_mm(ggml_metal_op_t ctx, int idx) {
     // the ops after the matmul that its output rotation does
     int n_fuse = 1;
     ggml_metal_trellis_epi epi = {};
-    if (ctx->use_fusion() && ggml_metal_trellis_epi_match(ctx->graph(), ctx->node_raw(idx), GGML_METAL_FUSION_FULL, &epi)) {
-        while (idx + n_fuse < ctx->n_nodes() && ctx->node_raw(idx + n_fuse) < ctx->node_raw(idx) + epi.n_raw) {
-            n_fuse++;
-        }
+    if (ctx->use_fusion() && ggml_metal_trellis_epi_match(ctx->graph(), ctx->node_raw(idx), ctx->raw_end(), GGML_METAL_FUSION_FULL, &epi)) {
+        n_fuse = ctx->count_raw_span(idx, epi.n_raw);
         ctx->count_fusions(GGML_METAL_FUSION_TRELLIS_EPI);
     } else {
         epi.flags = 0;
@@ -8151,7 +8165,7 @@ int ggml_metal_op_trellis_mm(ggml_metal_op_t ctx, int idx) {
         // the gate before the matmul, applied by its input rotation
         const ggml_tensor * ga = nullptr;
         const ggml_tensor * gb = nullptr;
-        if (ctx->use_fusion() && ggml_metal_trellis_gate_in(ctx->graph(), ctx->node_raw(idx), &ga, &gb)) {
+        if (ctx->use_fusion() && ggml_metal_trellis_gate_in(ctx->graph(), ctx->node_raw(idx), ctx->raw_end(), &ga, &gb)) {
             GGML_ASSERT(tl.mv);
             if (ctx->mem_ranges) {
                 if (!ggml_mem_ranges_check_src(ctx->mem_ranges, ga) || !ggml_mem_ranges_check_src(ctx->mem_ranges, gb)) {
@@ -8167,7 +8181,7 @@ int ggml_metal_op_trellis_mm(ggml_metal_op_t ctx, int idx) {
         // the next matmuls that read only inputs ready now: their kernels run with this one's
         int qs[GGML_METAL_TRELLIS_PRE_MAX];
         const int n_qs = tl.mv && ctx->use_fusion() ?
-            ggml_metal_trellis_pre_match(ctx->graph(), ctx->node_raw(idx), ctx->node_raw(ctx->n_nodes() - 1) + 1, GGML_METAL_FUSION_FULL, qs) : 0;
+            ggml_metal_trellis_pre_match(ctx->graph(), ctx->node_raw(idx), ctx->raw_end(), GGML_METAL_FUSION_FULL, qs) : 0;
         std::vector<std::pair<const ggml_tensor *, ggml_metal_trellis_launch>> pre;
         for (int k = 0; k < n_qs; ++k) {
             const ggml_tensor * q = ctx->graph()->nodes[qs[k]];
