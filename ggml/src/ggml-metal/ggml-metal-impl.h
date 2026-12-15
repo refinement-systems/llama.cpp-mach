@@ -1742,6 +1742,8 @@ typedef struct {
     float    sb[4];
 } ggml_metal_kargs_trellis_epi;
 
+#define GGML_METAL_MOE_REDUCE_MAX_EXPERTS 8
+
 typedef struct {
     int32_t  n;
     int32_t  r;

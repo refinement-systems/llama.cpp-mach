@@ -633,8 +633,8 @@ kernel void kernel_trellis_comb_epi(
     out[r] = trellis_epi_elem(epi, r, acc, past, cw, dyn, res, gate, state);
 }
 
-// shared-sv pre-FWHT combine: H(sum_{b in rot} (sc_b*w_b)*z_b) * sv + sum_{b in nvfp4} (sc_b*w_b)*z_b
-// runs 1 FWHT per (block, token) instead of n_used (3 KiB shm) and optionally applies T==1 conv/res epilogue
+// shared-sv pre-FWHT combine (n_tok > 1): H(sum_{b in rot} (sc_b*w_b)*z_b) * sv + sum_{b in nvfp4} (sc_b*w_b)*z_b
+// runs 1 FWHT per (block, token) instead of n_used (3 KiB shm)
 kernel void kernel_trellis_rot_out_comb_sv(
         constant ggml_metal_kargs_trellis_mm  & args,
         constant ggml_metal_kargs_trellis_epi & epi,
@@ -644,19 +644,12 @@ kernel void kernel_trellis_rot_out_comb_sv(
         device const char    * ids,
         device const char    * scr,
         device       char    * dst,
-        device const float   * past,
-        device const float   * cw,
-        device const float   * dyn,
-        device const float   * res,
-        device const float   * gate,
-        device       float   * state,
         device const float   * ew,
         threadgroup  float   * shm [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tid  [[thread_index_in_threadgroup]],
         ushort3 ntg3[[threads_per_threadgroup]]) {
     const ushort nth  = ntg3.x;
-    const int    F    = FC_trellis_epi;
     const int    m    = args.m;
     const int    blk  = args.blk_out;
     const int    r0   = (int) tgpig.x*blk;
@@ -664,8 +657,8 @@ kernel void kernel_trellis_rot_out_comb_sv(
     const int    nb   = args.n_used;
     const int    sl0  = tok*nb;
 
-    float cw_b[8];
-    bool  rot_b[8];
+    float cw_b[GGML_METAL_MOE_REDUCE_MAX_EXPERTS];
+    bool  rot_b[GGML_METAL_MOE_REDUCE_MAX_EXPERTS];
     bool  any_rot = false;
     bool  any_nv  = false;
     for (int b = 0; b < nb; ++b) {
@@ -731,9 +724,7 @@ kernel void kernel_trellis_rot_out_comb_sv(
                 }
             }
         }
-        out[r] = (F & ~GGML_METAL_TRELLIS_EPI_COMB)
-            ? trellis_epi_elem(epi, r, acc, past, cw, dyn, res, gate, state)
-            : acc;
+        out[r] = acc;
     }
 }
 
@@ -989,7 +980,8 @@ kernel void kernel_trellis_mm(
 }
 
 // z = T xr for batched prefill (NS = 32): BM=64 (4 x 16-row strips), BN=32 slots, BK=16 using Apple7 simdgroup_float8x8 MMA
-// FC_trellis_epi: fixed bits when homogeneous (0 = runtime d[1])
+// 9,344 B TG SRAM (sl + s_slot + per-SG sa + double-buffered sb0/sb1 -> 1 TG barrier/K-tile; 3 TGs/core = 384 thr/core on 32 KiB Apple7/8)
+// FC_trellis_ns: HAS_RBS | COLG_ON | COLG_OFF specialization flags; FC_trellis_epi: fixed bits when homogeneous (0 = runtime d[1])
 kernel void kernel_trellis_mm_mma(
         constant ggml_metal_kargs_trellis_mm & args,
         device const uint    * codes,

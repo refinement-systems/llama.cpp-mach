@@ -618,8 +618,6 @@ static bool ggml_metal_fusion_check_topk_moe(
     return true;
 }
 
-#define GGML_METAL_MOE_REDUCE_MAX_EXPERTS 8
-
 struct ggml_metal_moe_reduce_match {
     const ggml_tensor * experts;
     const ggml_tensor * weights;
@@ -1334,6 +1332,11 @@ bool ggml_metal_loop_ctrl_match(const ggml_cgraph * gf, int i, ggml_metal_fusion
             return false;
         }
     }
+    if (ggml_get_src_scale(down, 0) || ggml_get_src_scale(down, 1) ||
+        ggml_get_src_scale(f_raw, 0) || ggml_get_src_scale(f_raw, 1) ||
+        ggml_get_src_scale(g_raw, 0) || ggml_get_src_scale(g_raw, 1)) {
+        return false;
+    }
     for (const ggml_tensor * w : { wd, wf, wg }) {
         if ((w->type != GGML_TYPE_F32 && w->type != GGML_TYPE_BF16) || !ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1) {
             return false;
@@ -1419,6 +1422,10 @@ bool ggml_metal_loop_ctrl_match(const ggml_cgraph * gf, int i, ggml_metal_fusion
     // the final kernel reads element (i,t) of cur and msg before it writes element (i,t) of dst, which may be cur itself
     const bool exact = dst->data == cur_src->data && lc->cs == 1 && (n_tok == 1 || lc->ct == n);
     if (n_tok == 1) {
+        const size_t wd_align = (n % 2 == 0) ? (wd->type == GGML_TYPE_BF16 ? 8 : 16) : ggml_type_size(wd->type);
+        if (!wd->data || ((uintptr_t) wd->data) % wd_align != 0) {
+            return false;
+        }
         return !ggml_metal_fusion_overlap(down, cur_src) && !ggml_metal_fusion_overlap(down, msg_src) &&
             !ggml_metal_fusion_overlap(dst, down) && !ggml_metal_fusion_overlap(dst, msg_src) &&
             (exact || !ggml_metal_fusion_overlap(dst, cur_src));
@@ -1428,6 +1435,8 @@ bool ggml_metal_loop_ctrl_match(const ggml_cgraph * gf, int i, ggml_metal_fusion
         !ggml_metal_fusion_overlap(down, gate_in) && !ggml_metal_fusion_overlap(down, cur_src) &&
         !ggml_metal_fusion_overlap(down, msg_src) && !ggml_metal_fusion_overlap(f_raw, down) &&
         !ggml_metal_fusion_overlap(g_raw, down) && !ggml_metal_fusion_overlap(f_raw, cur_src) &&
+        !ggml_metal_fusion_overlap(f_raw, msg_src) &&
+        (lc->fg_overlap || !ggml_metal_fusion_overlap(g_raw, cur_src)) &&
         !ggml_metal_fusion_overlap(g_raw, msg_src) && !ggml_metal_fusion_overlap(dst, down) &&
         !ggml_metal_fusion_overlap(dst, f_raw) && !ggml_metal_fusion_overlap(dst, g_raw) &&
         !ggml_metal_fusion_overlap(dst, msg_src) && (exact || !ggml_metal_fusion_overlap(dst, cur_src));

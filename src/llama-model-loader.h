@@ -261,8 +261,9 @@ struct llama_model_loader {
     // byte ranges excluded from mmap-backed backend buffers (e.g. weights converted to another type in-memory)
     std::vector<std::pair<uint32_t, mapping_range>> excluded_ranges;
 
-    // release a weight's mmap pages
+    // release a weight's mmap pages, or all merged excluded_ranges spans (including shared boundary pages)
     void unmap_weight(const llama_tensor_weight & w) const;
+    void unmap_excluded_ranges() const;
 
     // read a byte range of a weight's data
     // with mmap, returns a pointer into the mapping, otherwise reads into buf and returns buf
