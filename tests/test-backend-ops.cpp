@@ -5522,7 +5522,21 @@ struct test_depth_mix : public test_case {
         ggml_tensor * queries = T == 1 ? query : ggml_repeat(ctx, query, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, Q, T));
         ggml_tensor * scores  = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, states, queries), nullptr, 1.0f/sqrtf((float) n), 0.0f);
         ggml_tensor * out     = ggml_mul_mat(ctx, scores, ggml_cont(ctx, ggml_transpose(ctx, states)));
-        if (norm_tail != 0) {
+        if (norm_tail == 3) {
+            // negative false-match guard when T == n: per-token scale [1, T] has nelements == n but mw->ne[0] == 1 != n
+            GGML_ASSERT(Q == 1 && T > 1);
+            ggml_tensor * w_tok = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, T);
+            ggml_set_name(w_tok, "norm_w_tok");
+            ggml_tensor * x = ggml_reshape_2d(ctx, out, n, T);
+            out = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w_tok);
+        } else if (norm_tail == 4) {
+            // negative false-match guard when T > 1: reshape across n/2 != n before RMS_NORM
+            GGML_ASSERT(Q == 1 && n % 2 == 0);
+            ggml_tensor * w_half = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n/2);
+            ggml_set_name(w_half, "norm_w_half");
+            ggml_tensor * x = ggml_reshape_2d(ctx, out, n/2, 2*T);
+            out = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w_half);
+        } else if (norm_tail != 0) {
             // as inkling2.cpp builds the norm of a one-query mix: [view -> cont ->] reshape -> rms_norm -> mul by the weight
             GGML_ASSERT(Q == 1);
             ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
@@ -5552,6 +5566,7 @@ struct test_loop_ctrl : public test_case {
     const int64_t n, r, T;
     const int views; // 1: msg is a copy of a column of a [4, n, T] tensor as build_layer() makes it, 2: cur is one too
     const bool in_place;
+    const ggml_type wtype;
     const int bad_concat; // 1: concatenate [n/2, 2, T] group views, which the matcher must not fuse
 
     std::string op_desc(ggml_tensor * t) override {
@@ -5563,11 +5578,13 @@ struct test_loop_ctrl : public test_case {
     bool use_weight_context() override { return in_place; }
 
     std::string vars() override {
-        return VARS_TO_STR5(n, r, T, views, in_place) + (bad_concat ? ",bad_concat=1" : "");
+        return VARS_TO_STR5(n, r, T, views, in_place) + (wtype != GGML_TYPE_F32 ? ",wtype=" + std::string(ggml_type_name(wtype)) : "") +
+               (bad_concat ? ",bad_concat=1" : "");
     }
 
-    test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1, int views = 0, bool in_place = false, int bad_concat = 0) :
-        n(n), r(r), T(T), views(views), in_place(in_place), bad_concat(bad_concat) {}
+    test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1, int views = 0, bool in_place = false, ggml_type wtype = GGML_TYPE_F32,
+            int bad_concat = 0) :
+        n(n), r(r), T(T), views(views), in_place(in_place), wtype(wtype), bad_concat(bad_concat) {}
 
     double max_nmse_err() override {
         return 5e-3;
@@ -5588,9 +5605,9 @@ struct test_loop_ctrl : public test_case {
         ggml_tensor * cur = in_place ? ggml_new_tensor_2d(ctx_weights, GGML_TYPE_F32, n, T) :
             views == 2 ? column(1) : ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
         ggml_tensor * msg = views >= 1 ? column(2) : ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
-        ggml_tensor * wd  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*n, r);
-        ggml_tensor * wg  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
-        ggml_tensor * wf  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
+        ggml_tensor * wd  = ggml_new_tensor_2d(ctx, wtype, 2*n, r);
+        ggml_tensor * wg  = ggml_new_tensor_2d(ctx, wtype, r, n);
+        ggml_tensor * wf  = ggml_new_tensor_2d(ctx, wtype, r, n);
         ggml_set_name(cur, "cur");
         ggml_set_name(msg, "msg");
 
@@ -14778,6 +14795,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // rows of cur that are 16 byte apart but start 4 bytes off a 16 byte boundary: the scalar fallback on the base address
     test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 3, false, 4, 1));
     test_cases.emplace_back(new test_depth_mix(2304, 4, 3, 3, false, 4, 1));
+    // out-of-register do_tail staging branch (n > 4*768 = 3072) at MAX_B = 16, plus negative false-match tail guards
+    test_cases.emplace_back(new test_depth_mix(3328, 15, 1, 1, false, 0, 0, 1));
+    test_cases.emplace_back(new test_depth_mix(3328, 15, 1, 3, false, 0, 0, 1));
+    test_cases.emplace_back(new test_depth_mix( 256,  3, 1, 256, false, 0, 0, 3));
+    test_cases.emplace_back(new test_depth_mix( 256,  3, 1,   3, false, 0, 0, 4));
     for (int64_t T : { 1, 4, 8 }) {
         test_cases.emplace_back(new test_loop_ctrl(2304, 64, T));
     }
@@ -14794,9 +14816,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_loop_ctrl_group(2304, 64, 3, 3, true, 4));
     test_cases.emplace_back(new test_loop_ctrl_group(2304, 64, 3, 1, true, 4));
     test_cases.emplace_back(new test_loop_ctrl_group(2304, 64, 1, 0, true, 4));
+    test_cases.emplace_back(new test_loop_ctrl_group(2304, 64, 3, 3, true, 16));
+    test_cases.emplace_back(new test_loop_ctrl_group(2304, 64, 1, 0, true, 16));
+    test_cases.emplace_back(new test_loop_ctrl(2304, 64, 16, 2));
+    // BF16 loop_ctrl weights (lossless zero-low-16 F32->BF16 load-time conversion, T=1, T=4, and T=16, even and odd n)
+    test_cases.emplace_back(new test_loop_ctrl(2304, 64,  1, 2, false, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_loop_ctrl(257,  40,  1, 1, false, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_loop_ctrl(2304, 64,  4, 2, false, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_loop_ctrl(257,  40,  4, 1, false, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_loop_ctrl(2304, 64, 16, 2, false, GGML_TYPE_BF16));
     // negative false-match guard: a [n/2, 4, T] group-RMSNorm concat must not fuse as a loop controller
-    test_cases.emplace_back(new test_loop_ctrl(2304, 64, 1, 0, false, 1));
-    test_cases.emplace_back(new test_loop_ctrl(2304, 64, 4, 0, false, 1));
+    test_cases.emplace_back(new test_loop_ctrl(2304, 64, 1, 0, false, GGML_TYPE_F32, 1));
+    test_cases.emplace_back(new test_loop_ctrl(2304, 64, 4, 0, false, GGML_TYPE_F32, 1));
     // n = 257: the last pass of the down kernel and the last block of the up kernel are partial
     test_cases.emplace_back(new test_loop_ctrl(257, 40, 3));
     for (int views : { 1, 2 }) {
@@ -15071,16 +15102,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_trellis_mm(64, 96, 1, 0, 1,  4, true, 96, 64, cfg));
         test_cases.emplace_back(new test_trellis_mm(80, 96, 1, 0, 1, 33, true, 96, 16, cfg));
     }
-    // MMA dual-pipe HASH + COLG/HAS_RBS specialization coverage (nt=33, colg=true, n_rbs=3, and mixed per-expert colg)
-    test_cases.emplace_back(new test_trellis_mm(64, 96, 1, 0, 1, 33, true, 96, 64,  3, 3, false));
-    test_cases.emplace_back(new test_trellis_mm(64, 96, 1, 0, 1, 33, true, 96, 64,  3, 0, true));
-    test_cases.emplace_back(new test_trellis_mm(64, 96, 1, 0, 1, 33, true, 96, 64,  1, 3, true));
-    test_cases.emplace_back(new test_trellis_mm(96, 96, 1, 9, 4, 30, false, 96, 96, -3, 0, false));
     // SHARED_XR (uniform su across non-NVFP4 experts/parts, mv and mm_mma) + non-16B HASH & odd-d[2] NVFP4 offsets
     test_cases.emplace_back(new test_trellis_mm(1152, 2304, 2, 18, 8,  1, true, 768, 384,  3, 0, false, false, true));
     test_cases.emplace_back(new test_trellis_mm(1152, 2304, 2, 18, 8,  4, true, 768, 384,  3, 0, false, false, true));
     test_cases.emplace_back(new test_trellis_mm(1152, 2304, 2, 18, 8, 12, true, 768, 384, 10, 0, false, false, true));
     test_cases.emplace_back(new test_trellis_mm(1152, 2304, 2, 18, 8, 40, true, 768, 384, 10, 0, false, false, true));
+    // MMA dual-pipe HASH + COLG/HAS_RBS specialization coverage (nt=33, colg=true, n_rbs=3, and mixed per-expert colg)
+    test_cases.emplace_back(new test_trellis_mm(64, 96, 1, 0, 1, 33, true, 96, 64,  3, 3, false));
+    test_cases.emplace_back(new test_trellis_mm(64, 96, 1, 0, 1, 33, true, 96, 64,  3, 0, true));
+    test_cases.emplace_back(new test_trellis_mm(64, 96, 1, 0, 1, 33, true, 96, 64,  1, 3, true));
+    test_cases.emplace_back(new test_trellis_mm(96, 96, 1, 9, 4, 30, false, 96, 96, -3, 0, false));
     // non-16B HASH and odd-d[2] NVFP4 offsets (mv and mm)
     for (int64_t nt : { 1, 4, 40 }) {
         test_cases.emplace_back(new test_trellis_mm(48, 48, 2, 9, 4, nt, true, 48, 48, -1, 0, false, false, false, true));

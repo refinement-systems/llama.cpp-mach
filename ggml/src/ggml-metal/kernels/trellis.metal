@@ -1703,12 +1703,12 @@ kernel void kernel_trellis_gather(
 }
 
 // loop controller, first half: down = wd [rms_norm(cur); rms_norm(msg)], a simdgroup per output, the normalized input in
-// threadgroup memory
+// threadgroup memory; FC_trellis_ns == 1 selects BF16 weights (exact 0-ULP expansion via uint << 16)
 kernel void kernel_loop_ctrl_down(
         constant ggml_metal_kargs_loop_ctrl & args,
         device const float * cur,
         device const float * msg,
-        device const float * wd,
+        device const void  * wd_v,
         device       float * down,
         threadgroup  float * shm [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
@@ -1758,26 +1758,50 @@ kernel void kernel_loop_ctrl_down(
     if (j >= args.r) {
         return;
     }
-    device const float * w = wd + (int64_t) j*2*n;
     float acc = 0.0f;
-    if (n % 2 == 0) {
-        device const float4 * w4 = (device const float4 *) w;
-        threadgroup const float4 * g4 = (threadgroup const float4 *) g;
-        float4 a0 = 0.0f;
-        float4 a1 = 0.0f;
-        int k = lane;
-        for (; k + 32 < n/2; k += 64) {
-            a0 += w4[k]*g4[k];
-            a1 += w4[k + 32]*g4[k + 32];
+    if (FC_trellis_ns == 1) {
+        device const ushort * w = (device const ushort *) wd_v + (int64_t) j*2*n;
+        if (n % 2 == 0) {
+            device const ushort4 * w4 = (device const ushort4 *) w;
+            threadgroup const float4 * g4 = (threadgroup const float4 *) g;
+            float4 a0 = 0.0f;
+            float4 a1 = 0.0f;
+            int k = lane;
+            for (; k + 32 < n/2; k += 64) {
+                a0 += as_type<float4>(uint4(w4[k]) << 16)*g4[k];
+                a1 += as_type<float4>(uint4(w4[k + 32]) << 16)*g4[k + 32];
+            }
+            if (k < n/2) {
+                a0 += as_type<float4>(uint4(w4[k]) << 16)*g4[k];
+            }
+            a0 += a1;
+            acc = (a0.x + a0.y) + (a0.z + a0.w);
+        } else {
+            for (int k = lane; k < 2*n; k += 32) {
+                acc += as_type<float>((uint) w[k] << 16)*g[k];
+            }
         }
-        if (k < n/2) {
-            a0 += w4[k]*g4[k];
-        }
-        a0 += a1;
-        acc = (a0.x + a0.y) + (a0.z + a0.w);
     } else {
-        for (int k = lane; k < 2*n; k += 32) {
-            acc += w[k]*g[k];
+        device const float * w = (device const float *) wd_v + (int64_t) j*2*n;
+        if (n % 2 == 0) {
+            device const float4 * w4 = (device const float4 *) w;
+            threadgroup const float4 * g4 = (threadgroup const float4 *) g;
+            float4 a0 = 0.0f;
+            float4 a1 = 0.0f;
+            int k = lane;
+            for (; k + 32 < n/2; k += 64) {
+                a0 += w4[k]*g4[k];
+                a1 += w4[k + 32]*g4[k + 32];
+            }
+            if (k < n/2) {
+                a0 += w4[k]*g4[k];
+            }
+            a0 += a1;
+            acc = (a0.x + a0.y) + (a0.z + a0.w);
+        } else {
+            for (int k = lane; k < 2*n; k += 32) {
+                acc += w[k]*g[k];
+            }
         }
     }
     acc = simd_sum(acc);
@@ -1787,13 +1811,13 @@ kernel void kernel_loop_ctrl_down(
 }
 
 // loop controller, second half: dst = cur - tanh(wf down)*cur + tanh(wg down)*msg, a simdgroup per output row, 4 rows per
-// simdgroup
+// simdgroup; FC_trellis_ns == 1 selects BF16 weights
 kernel void kernel_loop_ctrl_up(
         constant ggml_metal_kargs_loop_ctrl & args,
         device const float * cur,
         device const float * msg,
-        device const float * wf,
-        device const float * wg,
+        device const void  * wf_v,
+        device const void  * wg_v,
         device const float * down,
         device       float * dst,
         threadgroup  float * shm [[threadgroup(0)]],
@@ -1813,13 +1837,24 @@ kernel void kernel_loop_ctrl_up(
 
     const int i1 = min(args.n, (int) (tgpig.x + 1)*nsg*4);
     for (int i = tgpig.x*nsg*4 + sg; i < i1; i += nsg) {
-        device const float * f = wf + (int64_t) i*r;
-        device const float * h = wg + (int64_t) i*r;
         float af = 0.0f;
         float ag = 0.0f;
-        for (int j = lane; j < r; j += 32) {
-            af += f[j]*shm[j];
-            ag += h[j]*shm[j];
+        if (FC_trellis_ns == 1) {
+            device const ushort * f = (device const ushort *) wf_v + (int64_t) i*r;
+            device const ushort * h = (device const ushort *) wg_v + (int64_t) i*r;
+            for (int j = lane; j < r; j += 32) {
+                const float dj = shm[j];
+                af += as_type<float>((uint) f[j] << 16)*dj;
+                ag += as_type<float>((uint) h[j] << 16)*dj;
+            }
+        } else {
+            device const float * f = (device const float *) wf_v + (int64_t) i*r;
+            device const float * h = (device const float *) wg_v + (int64_t) i*r;
+            for (int j = lane; j < r; j += 32) {
+                const float dj = shm[j];
+                af += f[j]*dj;
+                ag += h[j]*dj;
+            }
         }
         af = simd_sum(af);
         ag = simd_sum(ag);
@@ -1830,12 +1865,272 @@ kernel void kernel_loop_ctrl_up(
     }
 }
 
-// depth mix: states = [stack; rms_norm(cur) or cur], dst[i*Q + q] = sum_b softmax_b(scale states_b . query_q) states_b[i],
-// with one query and tail rms_norm(that)*w; a threadgroup per chunk of nth channels in three steps over a scratch scr of
-// n_tg*(NS + 1) floats: the partial scores of each chunk, the mix of each chunk with its sum of squares, the norm
-#define DEPTH_MIX_NS (GGML_METAL_DEPTH_MIX_MAX_B*GGML_METAL_DEPTH_MIX_MAX_Q + 1)
+// batched (T >= 2) loop_ctrl pre: strided dual RMSNorm + concat into contiguous [2*n, T] gate_in
+kernel void kernel_loop_ctrl_batched_pre(
+        constant ggml_metal_kargs_loop_ctrl_batched & args,
+        device const float * cur,
+        device const float * msg,
+        device       float * gate,
+        threadgroup  float * shm [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tid  [[thread_index_in_threadgroup]],
+        ushort3 ntg3 [[threads_per_threadgroup]]) {
+    const ushort nth  = ntg3.x;
+    const ushort lane = tid & 31;
+    const ushort sg   = tid >> 5;
+    const ushort nsg  = nth >> 5;
+    const int    n    = args.n;
+    const int    t    = (int) tgpig.x;
 
-// the partial scores (b, q) at b*Q + q and the sum of squares of cur at NS - 1 of chunk tgpig.x
+    device const float * cp = cur  + (int64_t) t*args.ct;
+    device const float * mp = msg  + (int64_t) t*args.mt;
+    device       float * go = gate + (int64_t) t*2*n;
+
+    float sc = 0.0f;
+    float sm = 0.0f;
+    for (int i = tid; i < n; i += nth) {
+        const float c = cp[(int64_t) i*args.cs];
+        const float m = mp[(int64_t) i*args.ms];
+        sc += c*c;
+        sm += m*m;
+    }
+    sc = simd_sum(sc);
+    sm = simd_sum(sm);
+    if (lane == 0) {
+        shm[sg]     = sc;
+        shm[8 + sg] = sm;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float tc = 0.0f;
+    float tm = 0.0f;
+    for (int s = 0; s < nsg; ++s) {
+        tc += shm[s];
+        tm += shm[8 + s];
+    }
+    const float ic = rsqrt(tc/n + args.eps);
+    const float im = rsqrt(tm/n + args.eps);
+
+    for (int i = tid; i < n; i += nth) {
+        go[i]     = cp[(int64_t) i*args.cs]*ic;
+        go[n + i] = mp[(int64_t) i*args.ms]*im;
+    }
+}
+
+// batched (T >= 2) loop_ctrl post: (cur - tanh(f_raw)*cur) + tanh(g_raw)*msg -> dst
+kernel void kernel_loop_ctrl_batched_post(
+        constant ggml_metal_kargs_loop_ctrl_batched & args,
+        device const float * cur,
+        device const float * msg,
+        device const float * f_raw,
+        device const float * g_raw,
+        device       float * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tid  [[thread_index_in_threadgroup]],
+        ushort3 ntg3 [[threads_per_threadgroup]]) {
+    const int i = (int) tgpig.x*ntg3.x + tid;
+    const int t = (int) tgpig.y;
+    const int n = args.n;
+    if (i >= n) {
+        return;
+    }
+    const int64_t idx = (int64_t) t*n + i;
+    const float c = cur[(int64_t) t*args.ct + (int64_t) i*args.cs];
+    const float m = msg[(int64_t) t*args.mt + (int64_t) i*args.ms];
+    const float f = precise::tanh(f_raw[idx]);
+    const float g = precise::tanh(g_raw[idx]);
+    dst[idx] = (c - f*c) + g*m;
+}
+
+// single-TG-per-token fused depth_mix for all n_tokens >= 1 (eliminates transpose copy on prefill and 284->120 decode dispatches)
+// FC_trellis_epi: bit 0 = norm, bit 1 = tail (post-RMSNorm * w)
+kernel void kernel_depth_mix(
+        constant ggml_metal_kargs_depth_mix & args,
+        device const float * stack,
+        device const float * cur,
+        device const float * query,
+        device const float * w,
+        device       float * dst,
+        threadgroup  float * shm [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tid  [[thread_index_in_threadgroup]],
+        ushort3 ntg3 [[threads_per_threadgroup]]) {
+    const ushort nth  = ntg3.x;
+    const ushort lane = tid & 31;
+    const ushort sg   = tid >> 5;
+    const ushort nsg  = nth >> 5;
+    const int    n    = args.n;
+    const int    B    = args.B;
+    const int    B0   = B - 1;
+    const int    Q    = args.Q;
+    const int    t    = (int) tgpig.x;
+    const bool   do_norm = (FC_trellis_epi & GGML_METAL_DEPTH_MIX_NORM) != 0;
+    const bool   do_tail = (FC_trellis_epi & GGML_METAL_DEPTH_MIX_TAIL) != 0;
+
+    device const float * stack_t = stack + (int64_t) t*B0*n;
+    device const float * cur_t   = cur   + (int64_t) t*n;
+    device       float * dst_t   = dst   + (int64_t) t*Q*n;
+
+    constexpr int NS = GGML_METAL_DEPTH_MIX_MAX_B*GGML_METAL_DEPTH_MIX_MAX_Q;
+    threadgroup float * scores = shm;        // [NS]
+    threadgroup float * red    = shm + NS;   // [nsg * MAX_Q]
+    threadgroup float * scalar = red + nsg*GGML_METAL_DEPTH_MIX_MAX_Q; // [2]
+
+    // 1. Optional pre-RMSNorm scale of cur_t
+    float rc = 1.0f;
+    if (do_norm) {
+        float ss = 0.0f;
+        for (int i = tid; i < n; i += nth) {
+            const float v = cur_t[i];
+            ss += v*v;
+        }
+        ss = simd_sum(ss);
+        if (lane == 0) {
+            red[sg] = ss;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float tot = 0.0f;
+            for (int s = 0; s < nsg; ++s) {
+                tot += red[s];
+            }
+            scalar[0] = 1.0f/sqrt(tot/n + args.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        rc = scalar[0];
+    }
+
+    // 2. Dot products of each state b in [0, B) against each query q in [0, Q)
+    for (int b = 0; b < B; ++b) {
+        device const float * xb = (b == B0) ? cur_t : (stack_t + (int64_t) b*n);
+        float dq[GGML_METAL_DEPTH_MIX_MAX_Q];
+        FOR_UNROLL (int q = 0; q < GGML_METAL_DEPTH_MIX_MAX_Q; ++q) {
+            dq[q] = 0.0f;
+        }
+        for (int i = tid; i < n; i += nth) {
+            const float v = xb[i];
+            FOR_UNROLL (int q = 0; q < GGML_METAL_DEPTH_MIX_MAX_Q; ++q) if (q < Q) {
+                dq[q] += v*query[q*n + i];
+            }
+        }
+        FOR_UNROLL (int q = 0; q < GGML_METAL_DEPTH_MIX_MAX_Q; ++q) if (q < Q) {
+            const float s = simd_sum(dq[q]);
+            if (lane == 0) {
+                red[q*nsg + sg] = s;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < Q) {
+            float tot = 0.0f;
+            for (int s = 0; s < nsg; ++s) {
+                tot += red[tid*nsg + s];
+            }
+            scores[b*Q + tid] = args.scale*(b == B0 ? rc*tot : tot);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 3. Softmax over b in [0, B) per query q
+    if (tid < Q) {
+        const int q = tid;
+        float mx = -INFINITY;
+        for (int b = 0; b < B; ++b) {
+            mx = max(mx, scores[b*Q + q]);
+        }
+        float sum = 0.0f;
+        for (int b = 0; b < B; ++b) {
+            const float e = exp(scores[b*Q + q] - mx);
+            scores[b*Q + q] = e;
+            sum += e;
+        }
+        const float inv = 1.0f/sum;
+        for (int b = 0; b < B; ++b) {
+            scores[b*Q + q] *= inv;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4. Weighted sum + optional post-RMSNorm * w
+    if (do_tail) {
+        float sq = 0.0f;
+        if (n <= 4*nth) {
+            float reg_o[4];
+            int k = 0;
+            for (int i = tid; i < n; i += nth, ++k) {
+                float o = 0.0f;
+                for (int b = 0; b < B0; ++b) {
+                    o += scores[b]*stack_t[(int64_t) b*n + i];
+                }
+                o += scores[B0]*(rc*cur_t[i]);
+                reg_o[k] = o;
+                sq += o*o;
+            }
+            sq = simd_sum(sq);
+            if (lane == 0) {
+                red[sg] = sq;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                float tot = 0.0f;
+                for (int s = 0; s < nsg; ++s) {
+                    tot += red[s];
+                }
+                scalar[1] = 1.0f/sqrt(tot/n + args.eps_tail);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float rc_tail = scalar[1];
+            k = 0;
+            for (int i = tid; i < n; i += nth, ++k) {
+                dst_t[i] = (reg_o[k]*rc_tail)*w[i];
+            }
+        } else {
+            for (int i = tid; i < n; i += nth) {
+                float o = 0.0f;
+                for (int b = 0; b < B0; ++b) {
+                    o += scores[b]*stack_t[(int64_t) b*n + i];
+                }
+                o += scores[B0]*(rc*cur_t[i]);
+                dst_t[i] = o;
+                sq += o*o;
+            }
+            sq = simd_sum(sq);
+            if (lane == 0) {
+                red[sg] = sq;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                float tot = 0.0f;
+                for (int s = 0; s < nsg; ++s) {
+                    tot += red[s];
+                }
+                scalar[1] = 1.0f/sqrt(tot/n + args.eps_tail);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float rc_tail = scalar[1];
+            for (int i = tid; i < n; i += nth) {
+                dst_t[i] = (dst_t[i]*rc_tail)*w[i];
+            }
+        }
+    } else {
+        for (int i = tid; i < n; i += nth) {
+            const float c = rc*cur_t[i];
+            for (int q = 0; q < Q; ++q) {
+                float o = 0.0f;
+                for (int b = 0; b < B0; ++b) {
+                    o += scores[b*Q + q]*stack_t[(int64_t) b*n + i];
+                }
+                o += scores[B0*Q + q]*c;
+                dst_t[i*Q + q] = o;
+            }
+        }
+    }
+}
+
+// channel-chunked T == 1 depth_mix for GPUs with many cores: a threadgroup per chunk of nth channels in three steps
+// over the CONCAT memory used as scratch (n_tg*(B*Q + 2) floats, indexed with the runtime ns = B*Q + 1): the partial
+// scores of each chunk at b*Q + q and the sum of squares of cur at ns - 1, the mix of each chunk with its sum of squares
+// of the tail, then the norm of the tail. FC_trellis_epi: GGML_METAL_DEPTH_MIX_Q1 selects the Q == 1 variant with
+// B + 1 accumulators instead of 4*B + 1
 kernel void kernel_depth_mix_part(
         constant ggml_metal_kargs_depth_mix & args,
         device const float * stack,
@@ -1844,39 +2139,63 @@ kernel void kernel_depth_mix_part(
         device       float * scr,
         threadgroup  float * shm [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
-        ushort  tid[[thread_index_in_threadgroup]],
-        ushort3 ntg3[[threads_per_threadgroup]]) {
+        ushort  tid  [[thread_index_in_threadgroup]],
+        ushort3 ntg3 [[threads_per_threadgroup]]) {
     const ushort nth  = ntg3.x;
     const int    n    = args.n;
-    const int    B0   = args.B - 1;
+    const int    B    = args.B;
+    const int    B0   = B - 1;
     const int    Q    = args.Q;
     const ushort lane = tid % 32;
     const ushort sg   = tid / 32;
     const ushort nsg  = nth / 32;
-    const int    NS   = DEPTH_MIX_NS;
+    const int    NS   = B*Q + 1;
     const int    i    = tgpig.x*nth + tid;
 
-    float acc[NS];
-    FOR_UNROLL (int k = 0; k < NS; ++k) {
-        acc[k] = 0.0f;
-    }
-    if (i < n) {
-        const float c = cur[i];
-        acc[NS - 1] = c*c;
-        FOR_UNROLL (int q = 0; q < GGML_METAL_DEPTH_MIX_MAX_Q; ++q) if (q < Q) {
-            const float qv = query[q*n + i];
+    if (FC_trellis_epi & GGML_METAL_DEPTH_MIX_Q1) {
+        float acc[GGML_METAL_DEPTH_MIX_MAX_B + 1];
+        FOR_UNROLL (int k = 0; k <= GGML_METAL_DEPTH_MIX_MAX_B; ++k) {
+            acc[k] = 0.0f;
+        }
+        if (i < n) {
+            const float c  = cur[i];
+            const float qv = query[i];
+            acc[B] = c*c;
             FOR_UNROLL (int b = 0; b < GGML_METAL_DEPTH_MIX_MAX_B; ++b) if (b <= B0) {
-                acc[b*GGML_METAL_DEPTH_MIX_MAX_Q + q] = (b == B0 ? c : stack[b*n + i])*qv;
+                acc[b] = (b == B0 ? c : stack[b*n + i])*qv;
             }
         }
-    }
-    FOR_UNROLL (int k = 0; k < NS; ++k) {
-        const int kb = k/GGML_METAL_DEPTH_MIX_MAX_Q;
-        const int kq = k%GGML_METAL_DEPTH_MIX_MAX_Q;
-        if ((kb <= B0 && kq < Q) || k == NS - 1) {
-            const float v = simd_sum(acc[k]);
-            if (lane == 0) {
-                shm[(k == NS - 1 ? NS - 1 : kb*Q + kq)*nsg + sg] = v;
+        FOR_UNROLL (int k = 0; k <= GGML_METAL_DEPTH_MIX_MAX_B; ++k) {
+            if (k < NS) {
+                const float v = simd_sum(acc[k]);
+                if (lane == 0) {
+                    shm[k*nsg + sg] = v;
+                }
+            }
+        }
+    } else {
+        float acc[GGML_METAL_DEPTH_MIX_MAX_B*GGML_METAL_DEPTH_MIX_MAX_Q + 1];
+        FOR_UNROLL (int k = 0; k < GGML_METAL_DEPTH_MIX_MAX_B*GGML_METAL_DEPTH_MIX_MAX_Q + 1; ++k) {
+            acc[k] = 0.0f;
+        }
+        if (i < n) {
+            const float c = cur[i];
+            acc[GGML_METAL_DEPTH_MIX_MAX_B*GGML_METAL_DEPTH_MIX_MAX_Q] = c*c;
+            FOR_UNROLL (int q = 0; q < GGML_METAL_DEPTH_MIX_MAX_Q; ++q) if (q < Q) {
+                const float qv = query[q*n + i];
+                FOR_UNROLL (int b = 0; b < GGML_METAL_DEPTH_MIX_MAX_B; ++b) if (b <= B0) {
+                    acc[b*GGML_METAL_DEPTH_MIX_MAX_Q + q] = (b == B0 ? c : stack[b*n + i])*qv;
+                }
+            }
+        }
+        FOR_UNROLL (int k = 0; k < GGML_METAL_DEPTH_MIX_MAX_B*GGML_METAL_DEPTH_MIX_MAX_Q + 1; ++k) {
+            const int kb = k/GGML_METAL_DEPTH_MIX_MAX_Q;
+            const int kq = k%GGML_METAL_DEPTH_MIX_MAX_Q;
+            if ((kb <= B0 && kq < Q) || k == GGML_METAL_DEPTH_MIX_MAX_B*GGML_METAL_DEPTH_MIX_MAX_Q) {
+                const float v = simd_sum(acc[k]);
+                if (lane == 0) {
+                    shm[(k == GGML_METAL_DEPTH_MIX_MAX_B*GGML_METAL_DEPTH_MIX_MAX_Q ? NS - 1 : kb*Q + kq)*nsg + sg] = v;
+                }
             }
         }
     }
@@ -1899,8 +2218,8 @@ kernel void kernel_depth_mix_out(
         device       float * dst,
         threadgroup  float * shm [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
-        ushort  tid[[thread_index_in_threadgroup]],
-        ushort3 ntg3[[threads_per_threadgroup]]) {
+        ushort  tid  [[thread_index_in_threadgroup]],
+        ushort3 ntg3 [[threads_per_threadgroup]]) {
     const ushort nth  = ntg3.x;
     const int    n    = args.n;
     const int    B    = args.B;
@@ -1909,7 +2228,7 @@ kernel void kernel_depth_mix_out(
     const ushort lane = tid % 32;
     const ushort sg   = tid / 32;
     const ushort nsg  = nth / 32;
-    const int    NS   = DEPTH_MIX_NS;
+    const int    NS   = B*Q + 1;
     const int    i    = tgpig.x*nth + tid;
 
     threadgroup float * tot = shm;
@@ -1982,12 +2301,13 @@ kernel void kernel_depth_mix_norm(
         device const float * scr,
         device       float * dst,
         uint3   tgpig[[threadgroup_position_in_grid]],
-        ushort  tid[[thread_index_in_threadgroup]],
-        ushort3 ntg3[[threads_per_threadgroup]]) {
-    const int i = tgpig.x*ntg3.x + tid;
+        ushort  tid  [[thread_index_in_threadgroup]],
+        ushort3 ntg3 [[threads_per_threadgroup]]) {
+    const int NS = args.B*args.Q + 1;
+    const int i  = tgpig.x*ntg3.x + tid;
     float sq = 0.0f;
     for (int g = 0; g < args.n_tg; ++g) {
-        sq += scr[args.n_tg*DEPTH_MIX_NS + g];
+        sq += scr[args.n_tg*NS + g];
     }
     if (i < args.n) {
         dst[i] = (dst[i]*(1.0f/sqrt(sq/args.n + args.eps_tail)))*w[i];

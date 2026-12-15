@@ -185,7 +185,7 @@ static bool encoder_fuses_mul_mat_add(bool weight_res) {
 
     const int idxs[] = { 0, 1 };
     int n_fused = 1;
-    const ggml_metal_fusion * fusion = ggml_metal_fusion_next(gf, idxs, 2, 0, gf->n_nodes, GGML_METAL_FUSION_FULL, &n_fused);
+    const ggml_metal_fusion * fusion = ggml_metal_fusion_next(gf, idxs, 2, 0, gf->n_nodes, GGML_METAL_FUSION_FULL, nullptr, &n_fused);
     const bool fused = fusion != nullptr && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MUL_MAT_ADD;
     ggml_free(ctx_gf);
 
@@ -422,13 +422,13 @@ static bool check_depth_mix_cb_boundary() {
 
     int n_fused = 0;
     const ggml_metal_fusion * full = ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), 0, gf->n_nodes,
-            GGML_METAL_FUSION_FULL, &n_fused);
+            GGML_METAL_FUSION_FULL, nullptr, &n_fused);
     const bool fused_full = full != nullptr && ggml_metal_fusion_get_id(full) == GGML_METAL_FUSION_DEPTH_MIX && n_fused > 1;
 
     // a command-buffer end inside the fusion span must reject it instead of crossing the boundary
     int n_cut = 0;
     const ggml_metal_fusion * cut = ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), 0, 4,
-            GGML_METAL_FUSION_FULL, &n_cut);
+            GGML_METAL_FUSION_FULL, nullptr, &n_cut);
     const bool cut_rejected = cut == nullptr;
 
     // the splitter moves a boundary that falls inside the fusion to its end
@@ -461,7 +461,7 @@ static bool check_depth_mix_scaled_rejected() {
 
     int n_fused = 0;
     const ggml_metal_fusion * fusion = ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), 0, gf->n_nodes,
-            GGML_METAL_FUSION_FULL, &n_fused);
+            GGML_METAL_FUSION_FULL, nullptr, &n_fused);
     const bool rejected = fusion == nullptr || ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_DEPTH_MIX;
 
     ggml_backend_buffer_free(buf);
