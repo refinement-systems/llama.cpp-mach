@@ -887,7 +887,8 @@ static int ggml_metal_op_loop_ctrl(ggml_metal_op_t ctx, int idx) {
     for (int k = 0; k < n_ctrl; ++k) {
         const ggml_metal_loop_ctrl & lc = lcs[k];
         ggml_metal_op_concurrency_fused(ctx, { lc.cur, lc.msg, lc.wd }, { lc.down });
-        auto pipeline = ggml_metal_library_get_pipeline_trellis(lib, "kernel_loop_ctrl_down", -1, 0, 0);
+        const int wd_bf16 = lc.wd->type == GGML_TYPE_BF16 ? 1 : 0;
+        auto pipeline = ggml_metal_library_get_pipeline_trellis(lib, "kernel_loop_ctrl_down", wd_bf16, 0, 0);
         const int nsg = 4;
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes   (enc, &args[k], sizeof(args[k]), 0);
@@ -902,7 +903,8 @@ static int ggml_metal_op_loop_ctrl(ggml_metal_op_t ctx, int idx) {
     for (int k = 0; k < n_ctrl; ++k) {
         const ggml_metal_loop_ctrl & lc = lcs[k];
         ggml_metal_op_concurrency_fused(ctx, { lc.cur, lc.msg, lc.wf, lc.wg, lc.down }, { lc.dst });
-        auto pipeline = ggml_metal_library_get_pipeline_trellis(lib, "kernel_loop_ctrl_up", -1, 0, 0);
+        const int wfg_bf16 = lc.wf->type == GGML_TYPE_BF16 ? 1 : 0;
+        auto pipeline = ggml_metal_library_get_pipeline_trellis(lib, "kernel_loop_ctrl_up", wfg_bf16, 0, 0);
         const int nsg = 8;
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes   (enc, &args[k], sizeof(args[k]), 0);

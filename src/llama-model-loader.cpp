@@ -1740,6 +1740,12 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
         }
     }
 
+    for (const auto & ex : excluded_ranges) {
+        if (ex.first == idx) {
+            other.push_back(ex.second);
+        }
+    }
+
     return sub_ranges(merge_ranges(std::move(own_ranges)), merge_ranges(std::move(other)));
 }
 

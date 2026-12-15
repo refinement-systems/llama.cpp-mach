@@ -1714,12 +1714,12 @@ kernel void kernel_trellis_gather(
 }
 
 // loop controller, first half: down = wd [rms_norm(cur); rms_norm(msg)], a simdgroup per output, the normalized input in
-// threadgroup memory
+// threadgroup memory; FC_trellis_ns == 1 selects BF16 weights (exact 0-ULP expansion via uint << 16)
 kernel void kernel_loop_ctrl_down(
         constant ggml_metal_kargs_loop_ctrl & args,
         device const float * cur,
         device const float * msg,
-        device const float * wd,
+        device const void  * wd_v,
         device       float * down,
         threadgroup  float * shm [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
@@ -1769,26 +1769,50 @@ kernel void kernel_loop_ctrl_down(
     if (j >= args.r) {
         return;
     }
-    device const float * w = wd + (int64_t) j*2*n;
     float acc = 0.0f;
-    if (n % 2 == 0) {
-        device const float4 * w4 = (device const float4 *) w;
-        threadgroup const float4 * g4 = (threadgroup const float4 *) g;
-        float4 a0 = 0.0f;
-        float4 a1 = 0.0f;
-        int k = lane;
-        for (; k + 32 < n/2; k += 64) {
-            a0 += w4[k]*g4[k];
-            a1 += w4[k + 32]*g4[k + 32];
+    if (FC_trellis_ns == 1) {
+        device const ushort * w = (device const ushort *) wd_v + (int64_t) j*2*n;
+        if (n % 2 == 0) {
+            device const ushort4 * w4 = (device const ushort4 *) w;
+            threadgroup const float4 * g4 = (threadgroup const float4 *) g;
+            float4 a0 = 0.0f;
+            float4 a1 = 0.0f;
+            int k = lane;
+            for (; k + 32 < n/2; k += 64) {
+                a0 += as_type<float4>(uint4(w4[k]) << 16)*g4[k];
+                a1 += as_type<float4>(uint4(w4[k + 32]) << 16)*g4[k + 32];
+            }
+            if (k < n/2) {
+                a0 += as_type<float4>(uint4(w4[k]) << 16)*g4[k];
+            }
+            a0 += a1;
+            acc = (a0.x + a0.y) + (a0.z + a0.w);
+        } else {
+            for (int k = lane; k < 2*n; k += 32) {
+                acc += as_type<float>((uint) w[k] << 16)*g[k];
+            }
         }
-        if (k < n/2) {
-            a0 += w4[k]*g4[k];
-        }
-        a0 += a1;
-        acc = (a0.x + a0.y) + (a0.z + a0.w);
     } else {
-        for (int k = lane; k < 2*n; k += 32) {
-            acc += w[k]*g[k];
+        device const float * w = (device const float *) wd_v + (int64_t) j*2*n;
+        if (n % 2 == 0) {
+            device const float4 * w4 = (device const float4 *) w;
+            threadgroup const float4 * g4 = (threadgroup const float4 *) g;
+            float4 a0 = 0.0f;
+            float4 a1 = 0.0f;
+            int k = lane;
+            for (; k + 32 < n/2; k += 64) {
+                a0 += w4[k]*g4[k];
+                a1 += w4[k + 32]*g4[k + 32];
+            }
+            if (k < n/2) {
+                a0 += w4[k]*g4[k];
+            }
+            a0 += a1;
+            acc = (a0.x + a0.y) + (a0.z + a0.w);
+        } else {
+            for (int k = lane; k < 2*n; k += 32) {
+                acc += w[k]*g[k];
+            }
         }
     }
     acc = simd_sum(acc);
@@ -1798,13 +1822,13 @@ kernel void kernel_loop_ctrl_down(
 }
 
 // loop controller, second half: dst = cur - tanh(wf down)*cur + tanh(wg down)*msg, a simdgroup per output row, 4 rows per
-// simdgroup
+// simdgroup; FC_trellis_ns == 1 selects BF16 weights
 kernel void kernel_loop_ctrl_up(
         constant ggml_metal_kargs_loop_ctrl & args,
         device const float * cur,
         device const float * msg,
-        device const float * wf,
-        device const float * wg,
+        device const void  * wf_v,
+        device const void  * wg_v,
         device const float * down,
         device       float * dst,
         threadgroup  float * shm [[threadgroup(0)]],
@@ -1824,13 +1848,24 @@ kernel void kernel_loop_ctrl_up(
 
     const int i1 = min(args.n, (int) (tgpig.x + 1)*nsg*4);
     for (int i = tgpig.x*nsg*4 + sg; i < i1; i += nsg) {
-        device const float * f = wf + (int64_t) i*r;
-        device const float * h = wg + (int64_t) i*r;
         float af = 0.0f;
         float ag = 0.0f;
-        for (int j = lane; j < r; j += 32) {
-            af += f[j]*shm[j];
-            ag += h[j]*shm[j];
+        if (FC_trellis_ns == 1) {
+            device const ushort * f = (device const ushort *) wf_v + (int64_t) i*r;
+            device const ushort * h = (device const ushort *) wg_v + (int64_t) i*r;
+            for (int j = lane; j < r; j += 32) {
+                const float dj = shm[j];
+                af += as_type<float>((uint) f[j] << 16)*dj;
+                ag += as_type<float>((uint) h[j] << 16)*dj;
+            }
+        } else {
+            device const float * f = (device const float *) wf_v + (int64_t) i*r;
+            device const float * h = (device const float *) wg_v + (int64_t) i*r;
+            for (int j = lane; j < r; j += 32) {
+                const float dj = shm[j];
+                af += f[j]*dj;
+                ag += h[j]*dj;
+            }
         }
         af = simd_sum(af);
         ag = simd_sum(ag);
