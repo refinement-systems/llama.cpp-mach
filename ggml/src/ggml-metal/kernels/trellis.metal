@@ -1996,6 +1996,22 @@ kernel void kernel_depth_mix_norm(
 
 // one-token attention of the R query heads of kv head g over the cells c*C .. c*C + C, the bias of a cell taken from a
 // table at its relative position or, with rb, computed as w[pos]*rr - rs (0 - rs past the n_pw rows of w); one chunk
+typedef struct {
+    half   d;
+    int8_t qs[32];
+} trellis_q8_0;
+
+static inline void trellis_quantize_q8_0_lane(device trellis_q8_0 & blk, float v0, ushort lane) {
+#pragma METAL fp math_mode(safe)
+    const float amax = simd_max(fabs(v0));
+    const float d    = amax/127.0f;
+    const float id   = d != 0.0f ? 1.0f/d : 0.0f;
+    if (lane == 0) {
+        blk.d = (half) d;
+    }
+    blk.qs[lane] = (int8_t) round(v0*id);
+}
+
 // writes the output, more write partial sums for kernel_rel_attn_merge
 kernel void kernel_rel_attn(
         constant ggml_metal_kargs_rel_attn & args,
@@ -2022,19 +2038,24 @@ kernel void kernel_rel_attn(
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tid[[thread_index_in_threadgroup]],
         ushort3 ntg3[[threads_per_threadgroup]]) {
-    const int    c    = tgpig.x;
-    const int    g    = tgpig.y;
-    const ushort nth  = ntg3.x;
-    const ushort lane = tid % 32;
-    const ushort sg   = tid / 32;
-    const ushort nsg  = nth / 32;
-    const int    D    = args.D;
-    const int    R    = args.R;
-    const int    C    = args.C;
-    const int    DL   = D/32;
-    const int    j0   = c*C;
-    const int    n    = min(C, args.n_kv - j0);
-    const bool   one  = args.n_c == 1;
+    const int    c       = tgpig.x;
+    const int    g       = tgpig.y;
+    const ushort nth     = ntg3.x;
+    const ushort lane    = tid % 32;
+    const ushort sg      = tid / 32;
+    const ushort nsg     = nth / 32;
+    const int    R       = FC_trellis_ns;
+    const int    DL      = FC_trellis_epi;
+    const int    D       = DL*32;
+    const bool   has_rb   = (FC_trellis_paths &  1) != 0;
+    const bool   v_rows   = (FC_trellis_paths &  2) != 0;
+    const bool   has_sr   = (FC_trellis_paths &  4) != 0;
+    const bool   one      = (FC_trellis_paths &  8) != 0;
+    const bool   mask_f16 = (FC_trellis_paths & 16) != 0;
+    const bool   kv_q8_0  = (FC_trellis_paths & 32) != 0;
+    const int    C       = args.C;
+    const int    j0      = c*C;
+    const int    n       = min(C, args.n_kv - j0);
 
     if (args.fill_n > 0 && c == 0 && g == 0) {
         for (int i = tid; i < args.fill_n; i += nth) {
@@ -2043,20 +2064,34 @@ kernel void kernel_rel_attn(
     }
 
     // with sr, the new cell of kv head g into the K and V caches first, by the chunk that reads it (or the last one)
-    if (args.sr) {
+    if (has_sr) {
         const int64_t pk = kidx[0];
         if (c == min((int) (pk/C), args.n_c - 1)) {
-            device half * kd = (device half *) (kc + pk*args.nb_k1) + g*D;
-            for (int e = tid; e < D; e += nth) {
-                kd[e] = (half) kcur[g*D + e];
+            if (kv_q8_0) {
+                device trellis_q8_0 * kd = (device trellis_q8_0 *) (kc + pk*args.nb_k1) + g*(D/32);
+                for (int ib = sg; ib < D/32; ib += nsg) {
+                    trellis_quantize_q8_0_lane(kd[ib], kcur[g*D + ib*32 + lane], lane);
+                }
+            } else {
+                device half * kd = (device half *) (kc + pk*args.nb_k1) + g*D;
+                for (int e = tid; e < D; e += nth) {
+                    kd[e] = (half) kcur[g*D + e];
+                }
             }
         }
-        if (args.v_rows) {
+        if (v_rows) {
             const int64_t pv = vidx[0];
             if (c == min((int) (pv/C), args.n_c - 1)) {
-                device half * vd = (device half *) (vc + pv*args.sv_nb1) + g*D;
-                for (int e = tid; e < D; e += nth) {
-                    vd[e] = (half) vcur[g*D + e];
+                if (kv_q8_0) {
+                    device trellis_q8_0 * vd = (device trellis_q8_0 *) (vc + pv*args.sv_nb1) + g*(D/32);
+                    for (int ib = sg; ib < D/32; ib += nsg) {
+                        trellis_quantize_q8_0_lane(vd[ib], vcur[g*D + ib*32 + lane], lane);
+                    }
+                } else {
+                    device half * vd = (device half *) (vc + pv*args.sv_nb1) + g*D;
+                    for (int e = tid; e < D; e += nth) {
+                        vd[e] = (half) vcur[g*D + e];
+                    }
                 }
             }
         } else {
@@ -2070,38 +2105,89 @@ kernel void kernel_rel_attn(
         threadgroup_barrier(mem_flags::mem_device);
     }
 
-    float qr[GGML_METAL_REL_ATTN_MAX_R][8];
-    FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
-        device const float * qh = (device const float *) (q + (g*R + h)*args.nb_q2) + lane*DL;
-        FOR_UNROLL (int e = 0; e < 8; ++e) if (e < DL) {
-            qr[h][e] = qh[e];
+    float4 qr4[GGML_METAL_REL_ATTN_MAX_R];
+    float  qr[GGML_METAL_REL_ATTN_MAX_R][8];
+    if (DL == 4) {
+        FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+            qr4[h] = float4(*((device const packed_float4 *) (q + (g*R + h)*args.nb_q2) + lane));
+        }
+    } else {
+        FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+            device const float * qh = (device const float *) (q + (g*R + h)*args.nb_q2) + lane*DL;
+            FOR_UNROLL (int e = 0; e < 8; ++e) if (e < DL) {
+                qr[h][e] = qh[e];
+            }
         }
     }
 
     float rh[GGML_METAL_REL_ATTN_MAX_R] = { 0.0f };
-    if (args.rb && lane < args.n_rel) {
-        FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
-            rh[h] = rr[(g*R + h)*args.n_rel + lane];
+    float rs_r[GGML_METAL_REL_ATTN_MAX_R] = { 0.0f };
+    if (has_rb) {
+        if (lane < args.n_rel) {
+            FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+                rh[h] = rr[(g*R + h)*args.n_rel + lane];
+            }
+        }
+        if (lane == 0) {
+            FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+                rs_r[h] = rs[g*R + h];
+            }
         }
     }
 
     // the scores, one cell per simdgroup at a time: kq*scale + (bias + mask)
-    threadgroup float * sc  = shm;
-    threadgroup float * red = shm + R*C;
+    threadgroup float * sc      = shm;
+    threadgroup float * red_mx  = shm + R*C;
+    threadgroup float * red_sum = red_mx + nsg*R;
     for (int jj = sg; jj < n; jj += nsg) {
-        const int j = j0 + jj;
+        const int   j = j0 + jj;
+        const float m = mask_f16 ? (float) ((device const half *) mask)[j] : mask[j];
+        if (as_type<uint>(m) == 0xFF800000u) {
+            if (lane == 0) {
+                FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+                    sc[h*C + jj] = -INFINITY;
+                }
+            }
+            continue;
+        }
         const int p = pos[j];
-        device const half * kr = (device const half *) (k + j*args.nb_k1 + g*args.nb_k2) + lane*DL;
         float s[GGML_METAL_REL_ATTN_MAX_R] = { 0.0f };
-        FOR_UNROLL (int e = 0; e < 8; ++e) if (e < DL) {
-            const float kv = kr[e];
+        if (DL == 4) {
+            float4 kv;
+            if (kv_q8_0) {
+                device const trellis_q8_0 * kb = (device const trellis_q8_0 *) (k + j*args.nb_k1 + g*args.nb_k2) + (lane >> 3);
+                const float kd = (float) kb->d;
+                const int   iq = (lane & 7) << 2;
+                kv = kd*float4(*(device const packed_char4 *) (kb->qs + iq));
+            } else {
+                kv = float4(*((device const packed_half4 *) (k + j*args.nb_k1 + g*args.nb_k2) + lane));
+            }
             FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
-                s[h] += kv*qr[h][e];
+                s[h] = dot(kv, qr4[h]);
+            }
+        } else {
+            if (kv_q8_0) {
+                device const trellis_q8_0 * kb = (device const trellis_q8_0 *) (k + j*args.nb_k1 + g*args.nb_k2);
+                FOR_UNROLL (int e = 0; e < 8; ++e) if (e < DL) {
+                    const int idx = lane*DL + e;
+                    const float kv = (float) kb[idx >> 5].d*(float) kb[idx >> 5].qs[idx & 31];
+                    FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+                        s[h] += kv*qr[h][e];
+                    }
+                }
+            } else {
+                device const half * kr = (device const half *) (k + j*args.nb_k1 + g*args.nb_k2) + lane*DL;
+                FOR_UNROLL (int e = 0; e < 8; ++e) if (e < DL) {
+                    const float kv = kr[e];
+                    FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+                        s[h] += kv*qr[h][e];
+                    }
+                }
             }
         }
         float t[GGML_METAL_REL_ATTN_MAX_R] = { 0.0f };
-        if (args.rb) {
-            const float wv = p < args.n_pw && lane < args.n_rel ? ((device const float *) (w + p*args.nb_w1))[lane] : 0.0f;
+        if (has_rb && (uint) p < (uint) args.n_pw) {
+            const float wv = lane < args.n_rel ? ((device const float *) (w + p*args.nb_w1))[lane] : 0.0f;
             FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
                 t[h] = simd_sum(wv*rh[h]);
             }
@@ -2110,9 +2196,8 @@ kernel void kernel_rel_attn(
             s[h] = simd_sum(s[h]);
         }
         if (lane == 0) {
-            const float m = mask[j];
             FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
-                const float b = args.rb ? t[h] - rs[g*R + h] : *((device const float *) (tab + (g*R + h)*args.nb_t0 + p*args.nb_t1));
+                const float b = has_rb ? t[h] - rs_r[h] : *((device const float *) (tab + (g*R + h)*args.nb_t0 + p*args.nb_t1));
                 sc[h*C + jj] = s[h]*args.scale + (b + m);
             }
         }
@@ -2129,7 +2214,7 @@ kernel void kernel_rel_attn(
         }
         mx[h] = simd_max(mx[h]);
         if (lane == 0) {
-            red[sg*R + h] = mx[h];
+            red_mx[sg*R + h] = mx[h];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2137,7 +2222,7 @@ kernel void kernel_rel_attn(
         const float sk = args.sinks_fill ? args.fill : sinks[g*R + h];
         mx[h] = one ? sk : -INFINITY;
         for (int s = 0; s < nsg; ++s) {
-            mx[h] = max(mx[h], red[s*R + h]);
+            mx[h] = max(mx[h], red_mx[s*R + h]);
         }
         sum[h] = 0.0f;
         const float m0 = mx[h] == -INFINITY ? 0.0f : mx[h];
@@ -2147,83 +2232,163 @@ kernel void kernel_rel_attn(
             sum[h] += e;
         }
         sum[h] = simd_sum(sum[h]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
         if (lane == 0) {
-            red[sg*R + h] = sum[h];
+            red_sum[sg*R + h] = sum[h];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv[GGML_METAL_REL_ATTN_MAX_R];
     FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
         sum[h] = 0.0f;
         for (int s = 0; s < nsg; ++s) {
-            sum[h] += red[s*R + h];
+            sum[h] += red_sum[s*R + h];
         }
         if (one) {
             sum[h] += exp((args.sinks_fill ? args.fill : sinks[g*R + h]) - mx[h]);
-            const float inv = 1.0f/sum[h];
-            for (int jj = tid; jj < n; jj += nth) {
-                sc[h*C + jj] *= inv;
-            }
+            inv[h] = 1.0f/sum[h];
         }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // the values of rows of cells: one cell per simdgroup at a time and the dims over the lanes, then the sum of the
-    // simdgroups
-    if (args.v_rows) {
-        float o[GGML_METAL_REL_ATTN_MAX_R][8] = { { 0.0f } };
-        for (int jj = sg; jj < n; jj += nsg) {
-            device const half * vr = (device const half *) (v + (j0 + jj)*args.nb_v0 + g*args.nb_v2) + lane*DL;
-            FOR_UNROLL (int e = 0; e < 8; ++e) if (e < DL) {
-                const float vv = vr[e];
+    if (!one) {
+        bool any_active = false;
+        FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+            any_active = any_active || (as_type<uint>(mx[h]) != 0xFF800000u);
+        }
+        if (!any_active) {
+            for (int i = tid; i < R*D; i += nth) {
+                const int h = i/D;
+                const int d = i - h*D;
+                part[((g*R + h)*args.n_c + c)*(D + 2) + d] = 0.0f;
+            }
+            if (tid == 0) {
                 FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
-                    o[h][e] += sc[h*C + jj]*vv;
+                    part[((g*R + h)*args.n_c + c)*(D + 2) + D]     = -INFINITY;
+                    part[((g*R + h)*args.n_c + c)*(D + 2) + D + 1] = 0.0f;
+                }
+            }
+            return;
+        }
+    }
+
+    // the values of rows of cells: one cell per simdgroup at a time and the dims over the lanes, then head-by-head
+    // reduction aliasing shm (keeping SRAM <= 3.2-4.0 KiB for 32 SGs/core occupancy across long KV)
+    if (v_rows) {
+        float  o[GGML_METAL_REL_ATTN_MAX_R][8] = { { 0.0f } };
+        float4 o4[GGML_METAL_REL_ATTN_MAX_R]   = { float4(0.0f) };
+        if (DL == 4) {
+            for (int jj = sg; jj < n; jj += nsg) {
+                bool nz = false;
+                FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+                    nz = nz || (sc[h*C + jj] != 0.0f);
+                }
+                if (!nz) {
+                    continue;
+                }
+                float4 vv;
+                if (kv_q8_0) {
+                    device const trellis_q8_0 * vb = (device const trellis_q8_0 *) (v + (j0 + jj)*args.nb_v0 + g*args.nb_v2) + (lane >> 3);
+                    const float vd = (float) vb->d;
+                    const int   iq = (lane & 7) << 2;
+                    vv = vd*float4(*(device const packed_char4 *) (vb->qs + iq));
+                } else {
+                    vv = float4(*((device const packed_half4 *) (v + (j0 + jj)*args.nb_v0 + g*args.nb_v2) + lane));
+                }
+                FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+                    o4[h] += sc[h*C + jj]*vv;
+                }
+            }
+        } else {
+            for (int jj = sg; jj < n; jj += nsg) {
+                bool nz = false;
+                FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+                    nz = nz || (sc[h*C + jj] != 0.0f);
+                }
+                if (!nz) {
+                    continue;
+                }
+                if (kv_q8_0) {
+                    device const trellis_q8_0 * vb = (device const trellis_q8_0 *) (v + (j0 + jj)*args.nb_v0 + g*args.nb_v2);
+                    FOR_UNROLL (int e = 0; e < 8; ++e) if (e < DL) {
+                        const int idx = lane*DL + e;
+                        const float vv = (float) vb[idx >> 5].d*(float) vb[idx >> 5].qs[idx & 31];
+                        FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+                            o[h][e] += sc[h*C + jj]*vv;
+                        }
+                    }
+                } else {
+                    device const half * vr = (device const half *) (v + (j0 + jj)*args.nb_v0 + g*args.nb_v2) + lane*DL;
+                    FOR_UNROLL (int e = 0; e < 8; ++e) if (e < DL) {
+                        const float vv = vr[e];
+                        FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+                            o[h][e] += sc[h*C + jj]*vv;
+                        }
+                    }
                 }
             }
         }
-        threadgroup float * ov = red + nsg*R;
+        threadgroup float * ov = shm;
         FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
-            FOR_UNROLL (int e = 0; e < 8; ++e) if (e < DL) {
-                ov[(sg*R + h)*D + lane*DL + e] = o[h][e];
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int i = tid; i < R*D; i += nth) {
-            float t = 0.0f;
-            for (int s = 0; s < nsg; ++s) {
-                t += ov[s*R*D + i];
-            }
-            const int h = i/D;
-            const int d = i - h*D;
-            if (one) {
-                dst[(g*R + h)*D + d] = t;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (DL == 4) {
+                *((threadgroup float4 *) (ov + sg*D) + lane) = o4[h];
             } else {
-                part[((g*R + h)*args.n_c + c)*(D + 2) + d] = t;
+                FOR_UNROLL (int e = 0; e < 8; ++e) if (e < DL) {
+                    ov[sg*D + lane*DL + e] = o[h][e];
+                }
             }
-        }
-    }
-
-    // the values of transposed V: one dim per simdgroup at a time and the cells over the lanes
-    for (int d = sg; d < D && !args.v_rows; d += nsg) {
-        device const half * vr = (device const half *) (v + d*args.nb_v1 + g*args.nb_v2) + j0;
-        float o[GGML_METAL_REL_ATTN_MAX_R] = { 0.0f };
-        for (int jj = lane; jj < n; jj += 32) {
-            const float vv = vr[jj];
-            FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
-                o[h] += sc[h*C + jj]*vv;
-            }
-        }
-        FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
-            o[h] = simd_sum(o[h]);
-        }
-        if (lane == 0) {
-            FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int d = tid; d < D; d += nth) {
+                float t = 0.0f;
+                for (int s = 0; s < nsg; ++s) {
+                    t += ov[s*D + d];
+                }
                 if (one) {
-                    dst[(g*R + h)*D + d] = o[h];
+                    dst[(g*R + h)*D + d] = t*inv[h];
                 } else {
-                    part[((g*R + h)*args.n_c + c)*(D + 2) + d] = o[h];
+                    part[((g*R + h)*args.n_c + c)*(D + 2) + d] = t;
+                }
+            }
+        }
+    } else {
+        // the values of transposed V: one dim per simdgroup at a time and the cells over the lanes
+        const bool vec4 = ((j0 & 3) == 0) && ((args.nb_v1 & 7) == 0) && ((args.nb_v2 & 7) == 0) && ((C & 3) == 0);
+        const int n4 = n & ~3;
+        for (int d = sg; d < D; d += nsg) {
+            device const half * vr = (device const half *) (v + d*args.nb_v1 + g*args.nb_v2) + j0;
+            float o[GGML_METAL_REL_ATTN_MAX_R] = { 0.0f };
+            if (vec4) {
+                for (int jj = lane*4; jj < n4; jj += 128) {
+                    const float4 vv = float4(*((device const packed_half4 *) (vr + jj)));
+                    FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+                        const float4 sv = *((threadgroup const float4 *) (sc + h*C + jj));
+                        o[h] += dot(sv, vv);
+                    }
+                }
+                if (n4 + lane < n) {
+                    const int jj = n4 + lane;
+                    const float vv = vr[jj];
+                    FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+                        o[h] += sc[h*C + jj]*vv;
+                    }
+                }
+            } else {
+                for (int jj = lane; jj < n; jj += 32) {
+                    const float vv = vr[jj];
+                    FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+                        o[h] += sc[h*C + jj]*vv;
+                    }
+                }
+            }
+            FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+                o[h] = simd_sum(o[h]);
+            }
+            if (lane == 0) {
+                FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
+                    if (one) {
+                        dst[(g*R + h)*D + d] = o[h]*inv[h];
+                    } else {
+                        part[((g*R + h)*args.n_c + c)*(D + 2) + d] = o[h];
+                    }
                 }
             }
         }
@@ -2265,5 +2430,87 @@ kernel void kernel_rel_attn_merge(
             o += ph[c*(D + 2) + d]*exp(ph[c*(D + 2) + D] - m);
         }
         dst[hh*D + d] = o/l;
+    }
+}
+
+// standalone PAD + MUL_MAT + SUB relative-position bias table materialization (K <= 16)
+kernel void kernel_rel_bias(
+        constant ggml_metal_kargs_rel_bias & args,
+        device const float * w,
+        device const float * r,
+        device const float * s,
+        device       float * dst,
+        uint3   tgpig [[threadgroup_position_in_grid]],
+        uint3   ntgpig[[threadgroups_per_grid]],
+        ushort  tid   [[thread_index_in_threadgroup]],
+        ushort3 ntg3  [[threads_per_threadgroup]]) {
+    constexpr int MAX_K = 16;
+    constexpr int COLS  = 16;
+    threadgroup float r_tile[COLS][MAX_K];
+    threadgroup float s_tile[COLS];
+
+    const int     K       = FC_trellis_ns ? FC_trellis_ns : args.K;
+    const int     nrows_w = args.nrows_w;
+    const int     nrows   = args.nrows;
+    const int64_t ncols   = args.ncols;
+    const int     j       = tgpig.x*ntg3.x + tid;
+
+    float wj[MAX_K];
+    if (FC_trellis_ns == 16) {
+        if (j < nrows_w) {
+            device const packed_float4 * w4 = (device const packed_float4 *) (w + (int64_t) j*16);
+            const float4 v0 = float4(w4[0]), v1 = float4(w4[1]), v2 = float4(w4[2]), v3 = float4(w4[3]);
+            wj[ 0] = v0.x; wj[ 1] = v0.y; wj[ 2] = v0.z; wj[ 3] = v0.w;
+            wj[ 4] = v1.x; wj[ 5] = v1.y; wj[ 6] = v1.z; wj[ 7] = v1.w;
+            wj[ 8] = v2.x; wj[ 9] = v2.y; wj[10] = v2.z; wj[11] = v2.w;
+            wj[12] = v3.x; wj[13] = v3.y; wj[14] = v3.z; wj[15] = v3.w;
+        } else {
+            FOR_UNROLL (int k = 0; k < 16; ++k) {
+                wj[k] = 0.0f;
+            }
+        }
+    } else {
+        FOR_UNROLL (int k = 0; k < MAX_K; ++k) {
+            wj[k] = (k < K && j < nrows_w) ? w[(int64_t) j*K + k] : 0.0f;
+        }
+    }
+
+    const float4 w0 = float4(wj[ 0], wj[ 1], wj[ 2], wj[ 3]);
+    const float4 w1 = float4(wj[ 4], wj[ 5], wj[ 6], wj[ 7]);
+    const float4 w2 = float4(wj[ 8], wj[ 9], wj[10], wj[11]);
+    const float4 w3 = float4(wj[12], wj[13], wj[14], wj[15]);
+
+    for (int64_t c0 = (int64_t) tgpig.y*COLS; c0 < ncols; c0 += (int64_t) ntgpig.y*COLS) {
+        const int nc = (int) min((int64_t) COLS, ncols - c0);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int t = tid; t < nc*K; t += ntg3.x) {
+            r_tile[t/K][t%K] = r[c0*K + t];
+        }
+        if (tid < nc) {
+            s_tile[tid] = s[c0 + tid];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (j >= nrows) {
+            continue;
+        }
+        if (FC_trellis_ns == 16) {
+            for (int c = 0; c < nc; ++c) {
+                threadgroup const float4 * r4 = (threadgroup const float4 *) r_tile[c];
+                const float acc = dot(w0, r4[0]) + dot(w1, r4[1]) + dot(w2, r4[2]) + dot(w3, r4[3]);
+                dst[(c0 + c)*nrows + j] = acc - s_tile[c];
+            }
+        } else {
+            for (int c = 0; c < nc; ++c) {
+                float acc = 0.0f;
+                FOR_UNROLL (int k = 0; k < MAX_K; ++k) {
+                    if (k < K) {
+                        acc += wj[k]*r_tile[c][k];
+                    }
+                }
+                dst[(c0 + c)*nrows + j] = acc - s_tile[c];
+            }
+        }
     }
 }
