@@ -258,6 +258,9 @@ struct llama_model_loader {
     // data that this context never reads (lazy tensors, -cmoe tensors, ...)
     std::vector<mapping_range> get_mapping_ranges(uint32_t idx, ggml_context * ctx) const;
 
+    // byte ranges excluded from mmap-backed backend buffers (e.g. weights converted to another type in-memory)
+    std::vector<std::pair<uint32_t, mapping_range>> excluded_ranges;
+
     // release a weight's mmap pages
     void unmap_weight(const llama_tensor_weight & w) const;
 

@@ -5559,6 +5559,7 @@ struct test_loop_ctrl : public test_case {
     const int64_t n, r, T;
     const int views; // 1: msg is a copy of a column of a [4, n, T] tensor as build_layer() makes it, 2: cur is one too
     const bool in_place;
+    const ggml_type wtype;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5569,11 +5570,11 @@ struct test_loop_ctrl : public test_case {
     bool use_weight_context() override { return in_place; }
 
     std::string vars() override {
-        return VARS_TO_STR5(n, r, T, views, in_place);
+        return VARS_TO_STR5(n, r, T, views, in_place) + (wtype != GGML_TYPE_F32 ? ",wtype=" + std::string(ggml_type_name(wtype)) : "");
     }
 
-    test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1, int views = 0, bool in_place = false) :
-        n(n), r(r), T(T), views(views), in_place(in_place) {}
+    test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1, int views = 0, bool in_place = false, ggml_type wtype = GGML_TYPE_F32) :
+        n(n), r(r), T(T), views(views), in_place(in_place), wtype(wtype) {}
 
     double max_nmse_err() override {
         return 5e-3;
@@ -5594,9 +5595,9 @@ struct test_loop_ctrl : public test_case {
         ggml_tensor * cur = in_place ? ggml_new_tensor_2d(ctx_weights, GGML_TYPE_F32, n, T) :
             views == 2 ? column(1) : ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
         ggml_tensor * msg = views >= 1 ? column(2) : ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
-        ggml_tensor * wd  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*n, r);
-        ggml_tensor * wg  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
-        ggml_tensor * wf  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
+        ggml_tensor * wd  = ggml_new_tensor_2d(ctx, wtype, 2*n, r);
+        ggml_tensor * wg  = ggml_new_tensor_2d(ctx, wtype, r, n);
+        ggml_tensor * wf  = ggml_new_tensor_2d(ctx, wtype, r, n);
         ggml_set_name(cur, "cur");
         ggml_set_name(msg, "msg");
 
@@ -14745,6 +14746,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_loop_ctrl_group(2304, 64, 3, 3, true, 16));
     test_cases.emplace_back(new test_loop_ctrl_group(2304, 64, 1, 0, true, 16));
     test_cases.emplace_back(new test_loop_ctrl(2304, 64, 16, 2));
+    // BF16 loop_ctrl weights (lossless zero-low-16 F32->BF16 load-time conversion, T=1 and T=16)
+    test_cases.emplace_back(new test_loop_ctrl(2304, 64,  1, 2, false, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_loop_ctrl(257,  40,  1, 1, false, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_loop_ctrl(2304, 64, 16, 2, false, GGML_TYPE_BF16));
     // n = 257: the last pass of the down kernel and the last block of the up kernel are partial
     test_cases.emplace_back(new test_loop_ctrl(257, 40, 3));
     for (int views : { 1, 2 }) {

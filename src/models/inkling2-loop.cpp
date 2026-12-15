@@ -69,6 +69,22 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
     }
 }
 
+void llama_model_inkling2_loop::remap_arch_tensors(const std::unordered_map<ggml_tensor *, ggml_tensor *> & remap) {
+    auto rebind = [&](ggml_tensor * & t) {
+        auto it = remap.find(t);
+        if (it != remap.end()) {
+            t = it->second;
+        }
+    };
+    for (auto & l : loop_layers) {
+        for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
+            rebind(l.ctrl_down[c]);
+            rebind(l.ctrl_gain[c]);
+            rebind(l.ctrl_forget[c]);
+        }
+    }
+}
+
 std::unique_ptr<llm_graph_context> llama_model_inkling2_loop::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }

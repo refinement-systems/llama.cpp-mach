@@ -1335,9 +1335,12 @@ bool ggml_metal_loop_ctrl_match(const ggml_cgraph * gf, int i, ggml_metal_fusion
         }
     }
     for (const ggml_tensor * w : { wd, wf, wg }) {
-        if (w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1) {
+        if ((w->type != GGML_TYPE_F32 && w->type != GGML_TYPE_BF16) || !ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1) {
             return false;
         }
+    }
+    if (wf->type != wg->type) {
+        return false;
     }
     if (wd->ne[0] != 2*n || wf->ne[0] != r || wg->ne[0] != r || wf->ne[1] != n || wg->ne[1] != n) {
         return false;
