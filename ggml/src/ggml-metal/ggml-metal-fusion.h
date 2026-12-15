@@ -140,16 +140,23 @@ bool ggml_metal_trellis_epi_match(const struct ggml_cgraph * gf, int i, ggml_met
 // MUL(msg) -> ADD: dst = cur - tanh(forget)*cur + tanh(gain)*msg; cur and msg are read where the CONTs read them
 typedef struct ggml_metal_loop_ctrl {
     int n_raw;
-    const struct ggml_tensor * cur;  // n values, element stride cs floats
+    const struct ggml_tensor * cur;     // n values per token, element stride cs, token stride ct floats
     const struct ggml_tensor * msg;
-    const struct ggml_tensor * wd;   // [2n, r]
-    const struct ggml_tensor * wf;   // [r, n]
+    const struct ggml_tensor * wd;      // [2n, r]
+    const struct ggml_tensor * wf;      // [r, n]
     const struct ggml_tensor * wg;
-    const struct ggml_tensor * down; // [r]
-    const struct ggml_tensor * dst;  // [n]
+    const struct ggml_tensor * gate_in; // [2n, T] contiguous (nd[2], used for T >= 2)
+    const struct ggml_tensor * down;    // [r, T]
+    const struct ggml_tensor * f_raw;   // [n, T] (nd[4], used for T >= 2)
+    const struct ggml_tensor * g_raw;   // [n, T] (nd[8], used for T >= 2)
+    const struct ggml_tensor * dst;     // [n, T]
     int64_t cs;
+    int64_t ct;
     int64_t ms;
+    int64_t mt;
+    int64_t n_tok;
     float   eps;
+    bool    fg_overlap;
 } ggml_metal_loop_ctrl;
 
 bool ggml_metal_loop_ctrl_match(const struct ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode, ggml_metal_loop_ctrl * lc);

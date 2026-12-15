@@ -1750,6 +1750,16 @@ typedef struct {
     float    eps;
 } ggml_metal_kargs_loop_ctrl;
 
+typedef struct {
+    int32_t  n;
+    int32_t  T;
+    int64_t  cs;
+    int64_t  ct;
+    int64_t  ms;
+    int64_t  mt;
+    float    eps;
+} ggml_metal_kargs_loop_ctrl_batched;
+
 // the most rows and queries of a fused depth mix
 #define GGML_METAL_DEPTH_MIX_MAX_B 16
 #define GGML_METAL_DEPTH_MIX_MAX_Q 4
