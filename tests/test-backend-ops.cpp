@@ -15626,6 +15626,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F16, GGML_TYPE_F16, {128, 2, 3, 1}, {128, 2, 3, 1}, {0, 0, 0, 0}, {0, 0, 0, 0}, false, {128, 4, 3, 1})); // strided dst
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {64, 16, 1, 1}, {1, 64, 16, 1}, {1, 2, 0, 3}, {0, 0, 0, 0}, false, {32, 64, 16, 1})); // permuted src, strided dst
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F16, GGML_TYPE_F16, {64, 16, 1, 1}, {1, 64, 16, 1}, {1, 2, 0, 3}, {0, 0, 0, 0}, false, {32, 64, 16, 1})); // permuted src, strided dst
+    // unit-width [1, N, T, B] collapse (ne[3] > 1, strided dst with matching ne[1], and reshaped ne01 != ne1 strided-dst OOB guard)
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32,  GGML_TYPE_F32,  {1, 64, 16, 2}, {1, 64, 16, 2}, {0, 0, 0, 0}, {0, 0, 0, 0}, false, {1, 64, 24, 2}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_BF16, GGML_TYPE_BF16, {1, 64, 16, 2}, {1, 64, 16, 2}, {0, 0, 0, 0}, {0, 0, 0, 0}, false, {1, 64, 24, 2}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32,  GGML_TYPE_F32,  {1,  6,  4, 1}, {1,  2, 12, 1}, {0, 0, 0, 0}, {0, 0, 0, 0}, false, {1,  8, 12, 1}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32,  GGML_TYPE_F32,  {1,  3,  4, 1}, {1,  4,  3, 1}, {0, 0, 0, 0}, {0, 0, 0, 0}, false, {1,  8,  3, 1}));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {2, 2, 524281, 1}, {-1,-1,-1,-1}, {1, 0, 2, 3}));
     // CPY - different src/dst shapes (reshaping via CPY)
     // Use permutations of {3, 5, 7, 32}. Total elements: 3*5*7*32 = 3360.

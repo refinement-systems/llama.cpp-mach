@@ -2799,10 +2799,26 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
-    GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
-    GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
-    GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
-    GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
+    const bool collapse = op->src[0]->ne[0] == 1 && op->ne[0] == 1 && op->src[0]->type == op->type &&
+        !ggml_is_quantized(op->type) && op->src[0]->nb[1] == ggml_type_size(op->type) && op->nb[1] == ggml_type_size(op->type) &&
+        (op->src[0]->ne[1] == op->ne[1] || ggml_is_contiguous(op));
+
+    const int32_t  ne00 = collapse ? (int32_t) op->src[0]->ne[1] : (int32_t) op->src[0]->ne[0];
+    const int32_t  ne01 = collapse ? (int32_t) op->src[0]->ne[2] : (int32_t) op->src[0]->ne[1];
+    const int32_t  ne02 = collapse ? (int32_t) op->src[0]->ne[3] : (int32_t) op->src[0]->ne[2];
+    const int32_t  ne03 = collapse ? 1                           : (int32_t) op->src[0]->ne[3];
+    const uint64_t nb00 = collapse ? op->src[0]->nb[1] : op->src[0]->nb[0];
+    const uint64_t nb01 = collapse ? op->src[0]->nb[2] : op->src[0]->nb[1];
+    const uint64_t nb02 = collapse ? op->src[0]->nb[3] : op->src[0]->nb[2];
+    const uint64_t nb03 = op->src[0]->nb[3];
+    const int32_t  ne0  = collapse ? (int32_t) op->ne[1] : (int32_t) op->ne[0];
+    const int32_t  ne1  = collapse ? (int32_t) op->ne[2] : (int32_t) op->ne[1];
+    const int32_t  ne2  = collapse ? (int32_t) op->ne[3] : (int32_t) op->ne[2];
+    const int32_t  ne3  = collapse ? 1                   : (int32_t) op->ne[3];
+    const uint64_t nb0  = collapse ? op->nb[1] : op->nb[0];
+    const uint64_t nb1  = collapse ? op->nb[2] : op->nb[1];
+    const uint64_t nb2  = collapse ? op->nb[3] : op->nb[2];
+    const uint64_t nb3  = op->nb[3];
 
     auto pipeline = ggml_metal_library_get_pipeline_cpy(lib, op->src[0]->type, op->type);
 
