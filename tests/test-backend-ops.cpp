@@ -18029,6 +18029,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 1100, 256, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, true));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1100,   7, 2, 33, false, true, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3,  128,   1, 1, 33, false, true, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3,  128,   1, 1, 33, false, true, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 4096,   1, 1, 33, false, true, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 9000,   1, 1, 33, false, true, GGML_TYPE_Q8_0, 0.0f, false, true));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(192, 2, 3,  600,   1, 1, 33, false, true, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(72, 2, 3, 545, 65, 1, 17, false, true, GGML_TYPE_F16, 10.0f, true));
 
     // Head and KV tails in non-causal vision attention.
