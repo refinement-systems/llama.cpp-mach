@@ -5411,6 +5411,7 @@ struct test_loop_ctrl : public test_case {
     const int64_t n, r, T;
     const int views; // 1: msg is a copy of a column of a [4, n, T] tensor as build_layer() makes it, 2: cur is one too
     const bool in_place;
+    const int bad_concat; // 1: concatenate [n/2, 2, T] group views, which the matcher must not fuse
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5421,11 +5422,11 @@ struct test_loop_ctrl : public test_case {
     bool use_weight_context() override { return in_place; }
 
     std::string vars() override {
-        return VARS_TO_STR5(n, r, T, views, in_place);
+        return VARS_TO_STR5(n, r, T, views, in_place) + (bad_concat ? ",bad_concat=1" : "");
     }
 
-    test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1, int views = 0, bool in_place = false) :
-        n(n), r(r), T(T), views(views), in_place(in_place) {}
+    test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1, int views = 0, bool in_place = false, int bad_concat = 0) :
+        n(n), r(r), T(T), views(views), in_place(in_place), bad_concat(bad_concat) {}
 
     double max_nmse_err() override {
         return 5e-3;
@@ -5452,7 +5453,13 @@ struct test_loop_ctrl : public test_case {
         ggml_set_name(cur, "cur");
         ggml_set_name(msg, "msg");
 
-        ggml_tensor * gate = ggml_concat(ctx, ggml_reshape_3d(ctx, cur, n, 1, T), ggml_reshape_3d(ctx, msg, n, 1, T), 1);
+        ggml_tensor * gate;
+        if (bad_concat) {
+            GGML_ASSERT(n % 2 == 0);
+            gate = ggml_concat(ctx, ggml_reshape_3d(ctx, cur, n/2, 2, T), ggml_reshape_3d(ctx, msg, n/2, 2, T), 1);
+        } else {
+            gate = ggml_concat(ctx, ggml_reshape_3d(ctx, cur, n, 1, T), ggml_reshape_3d(ctx, msg, n, 1, T), 1);
+        }
         gate = ggml_reshape_2d(ctx, ggml_rms_norm(ctx, gate, 1e-6f), 2*n, T);
         gate = ggml_mul_mat(ctx, wd, gate);
 
@@ -12917,6 +12924,7 @@ struct test_trellis_mm : public test_case {
     const int64_t n_rbs;    // 0: no row-group scales
     const bool    colg;     // column gammas instead of wave gammas
     const bool    io;       // input and output scales
+    const bool    unaligned_off;
 
     ggml_tensor * x_in   = nullptr;  // the input to use instead of a new one (test_trellis_group)
     ggml_tensor * ids_in = nullptr;  // the ids to use instead of new ones (test_trellis_moe_chain)
@@ -12955,19 +12963,36 @@ struct test_trellis_mm : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR13(m, n, n_part, n_exp, n_used, n_tokens, shared_x, rot_in, rot_out, cfg, n_rbs, colg, io);
+        return VARS_TO_STR13(m, n, n_part, n_exp, n_used, n_tokens, shared_x, rot_in, rot_out, cfg, n_rbs, colg, io) +
+               (unaligned_off ? ",unaligned_off=1" : "");
     }
 
     double max_nmse_err() override {
         return 5e-7;
     }
 
+    int64_t next_off_before(int64_t im, int64_t off) const {
+        if (!unaligned_off) {
+            return off;
+        }
+        if (cfg_of(im).first == GGML_TRELLIS_KIND_NVFP4) {
+            return off | 1; // 2-byte aligned (odd d[2])
+        }
+        const int64_t even = (off + 1) & ~int64_t(1);
+        return (even & 2) ? even : (even + 2); // 4-byte aligned (d[2] % 4 == 2, non-8B/16B)
+    }
+
+    int64_t total_words() const {
+        int64_t off = 0;
+        for (int64_t im = 0; im < n_mat(); ++im) {
+            off = next_off_before(im, off) + words_of(im);
+        }
+        return off;
+    }
+
     // bytes the op has to read: the codes of the experts in use, the inputs and the result
     size_t op_size(ggml_tensor * t) override {
-        int64_t words = 0;
-        for (int64_t im = 0; im < n_mat(); ++im) {
-            words += words_of(im);
-        }
+        const int64_t words = total_words();
         const int64_t n_act = n_exp ? std::min<int64_t>(n_exp, n_used*n_tokens) : 1;
         const int64_t n_e   = std::max<int64_t>(n_exp, 1);
         return words*2*n_act/n_e + ggml_nbytes(t->src[6]) + ggml_nbytes(t);
@@ -12975,15 +13000,12 @@ struct test_trellis_mm : public test_case {
 
     test_trellis_mm(int64_t m = 64, int64_t n = 96, int64_t n_part = 1, int64_t n_exp = 0, int64_t n_used = 1,
             int64_t n_tokens = 3, bool shared_x = true, int rot_in = 96, int rot_out = 64, int cfg = -1,
-            int64_t n_rbs = 0, bool colg = false, bool io = false)
+            int64_t n_rbs = 0, bool colg = false, bool io = false, bool unaligned_off = false)
         : m(m), n(n), n_part(n_part), n_exp(n_exp), n_used(n_used), n_tokens(n_tokens), shared_x(shared_x),
-          rot_in(rot_in), rot_out(rot_out), cfg(cfg), n_rbs(n_rbs), colg(colg), io(io) {}
+          rot_in(rot_in), rot_out(rot_out), cfg(cfg), n_rbs(n_rbs), colg(colg), io(io), unaligned_off(unaligned_off) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        int64_t words = 0;
-        for (int64_t im = 0; im < n_mat(); ++im) {
-            words += words_of(im);
-        }
+        const int64_t words = total_words();
         ggml_tensor * codes = ggml_new_tensor_1d(ctx, GGML_TYPE_I16, words);
         ggml_set_name(codes, "codes");
         ggml_tensor * desc  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, GGML_TRELLIS_DESC, n_mat());
@@ -13044,6 +13066,7 @@ struct test_trellis_mm : public test_case {
                 // keep the E4M3 block scales of the NVFP4 matrices finite and moderate
                 int64_t off = 0;
                 for (int64_t im = 0; im < n_mat(); ++im) {
+                    off = next_off_before(im, off);
                     if (cfg_of(im).first == GGML_TRELLIS_KIND_NVFP4) {
                         uint8_t * s = (uint8_t *) (data.data() + off) + m*n/2;
                         for (int64_t k = 0; k < m*n/16; ++k) {
@@ -13058,6 +13081,7 @@ struct test_trellis_mm : public test_case {
                 std::vector<int32_t> data(ggml_nelements(t), 0);
                 int64_t off = 0;
                 for (int64_t im = 0; im < n_mat(); ++im) {
+                    off = next_off_before(im, off);
                     const auto [kind, bits] = cfg_of(im);
                     int32_t * d = data.data() + im*GGML_TRELLIS_DESC;
                     d[0] = kind;
@@ -14464,6 +14488,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rel_attn(128, 24, 8, 256, 1025, 16, true, false, true)); // V cached like K
     test_cases.emplace_back(new test_rel_attn(128, 24, 8, 1300, 1025, 16, true, true, true));
     test_cases.emplace_back(new test_rel_attn(64, 8, 2, 100, 40, 7, false, false, true));
+    test_cases.emplace_back(new test_rel_attn(192, 8, 2, 513, 1025, 16, true, false, false)); // D > 160 chunk boundary (n_c=2/3)
+    test_cases.emplace_back(new test_rel_attn(192, 8, 2, 641, 1025, 16, true, false, false));
+    test_cases.emplace_back(new test_rel_attn(256, 8, 2, 513, 1025, 16, true, false, false));
+    test_cases.emplace_back(new test_rel_attn(256, 8, 2, 833, 1025, 16, true, false, false));
     test_cases.emplace_back(new test_rel_bias(4, 7, 4, 63, 8201));     // several column tiles per block and a partial last tile
     test_cases.emplace_back(new test_rel_bias(5, 37, 1, 6, 11));       // K < 16 and a partial last column tile
     test_cases.emplace_back(new test_rel_bias(17, 50, 1, 6, 3));       // K > 16 takes the unfused path, the case checks only the result
@@ -14548,6 +14576,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_loop_ctrl_group(2304, 64, 3, 3, true, 4));
     test_cases.emplace_back(new test_loop_ctrl_group(2304, 64, 3, 1, true, 4));
     test_cases.emplace_back(new test_loop_ctrl_group(2304, 64, 1, 0, true, 4));
+    // negative false-match guard: a [n/2, 4, T] group-RMSNorm concat must not fuse as a loop controller
+    test_cases.emplace_back(new test_loop_ctrl(2304, 64, 1, 0, false, 1));
+    test_cases.emplace_back(new test_loop_ctrl(2304, 64, 4, 0, false, 1));
     // n = 257: the last pass of the down kernel and the last block of the up kernel are partial
     test_cases.emplace_back(new test_loop_ctrl(257, 40, 3));
     for (int views : { 1, 2 }) {
@@ -14786,6 +14817,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // dense with the slots along dim 1 (the shape the graph passes: one row of x per token)
     test_cases.emplace_back(new test_trellis_mm(96, 192, 1, 0, 5, 2, false, 192, 96));
     test_cases.emplace_back(new test_trellis_mm(80, 96, 1, 0, 20, 1, false, 96, 16, -1, 0, false, true));
+    // non-16B HASH and odd-d[2] NVFP4 offsets (mv, mm, and mm_mma n_tokens=40)
+    for (int64_t nt : { 1, 4, 40 }) {
+        test_cases.emplace_back(new test_trellis_mm(48, 48, 2, 9, 4, nt, true, 48, 48, -1, 0, false, false, true));
+        test_cases.emplace_back(new test_trellis_mm(64, 96, 1, 0, 1, nt, true, 96, 64,  3, 0, false, false, true));
+        test_cases.emplace_back(new test_trellis_mm(64, 96, 1, 0, 1, nt, true, 96, 64,  8, 0, false, false, true));
+    }
     test_cases.emplace_back(new test_trellis_get_rows());
     test_cases.emplace_back(new test_trellis_get_rows(2304, 256, 37, 1));
     test_cases.emplace_back(new test_trellis_get_rows(1024, 128, 9, 17));

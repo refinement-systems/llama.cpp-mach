@@ -600,11 +600,11 @@ kernel void kernel_trellis_mm(
             TRELLIS_ACC(wa, wb, gs, b);
         }
     } else if (active && kind == TRELLIS_KIND_NVFP4) {
-        device const uchar * q8 = (device const uchar *) cw;
+        device const uchar * q8 = (device const uchar *) codes + ((uint64_t) (uint) d[2] << 1);
         const int64_t rb = (int64_t) (a*16 + ri)*n;
         for (int b = b0; b < b1; ++b) {
             const int64_t c  = rb + 16*b + ci;
-            const uint    qv = *(device const uint *) (q8 + c/2);
+            const uint    qv = as_type<uint>(*(device const packed_ushort2 *) (q8 + c/2));
             const float   sc = f8_e4m3_to_fp32(q8[(int64_t) m*n/2 + c/16]);
             const float4 wa = sc*float4(kvalues_mxfp4_f[qv & 15], kvalues_mxfp4_f[(qv >> 4) & 15],
                                         kvalues_mxfp4_f[(qv >> 8) & 15], kvalues_mxfp4_f[(qv >> 12) & 15]);
@@ -816,10 +816,10 @@ kernel void kernel_trellis_mv(
             device const float4 * x4 = (device const float4 *) (xr + 16*b);
             const float4 xq[4] = { x4[0], x4[1], x4[2], x4[3] };
             if ((PM & GGML_METAL_TRELLIS_PATH_ANY) && kind == TRELLIS_KIND_NVFP4) {
-                device const uchar * q8 = (device const uchar *) cw;
+                device const uchar * q8 = (device const uchar *) codes + ((uint64_t) (uint) d[2] << 1);
                 for (int r = 0; r < 16; ++r) {
                     const int64_t c  = (int64_t) (a*16 + r)*n + 16*b;
-                    const uint2   qv = *(device const uint2 *) (q8 + c/2);
+                    const uint2   qv = as_type<uint2>(*(device const packed_ushort4 *) (q8 + c/2));
                     const float   sc = f8_e4m3_to_fp32(q8[(int64_t) m*n/2 + c/16]);
                     float s = 0.0f;
                     FOR_UNROLL (int h = 0; h < 2; ++h) {
@@ -1360,7 +1360,7 @@ kernel void kernel_rel_attn(
         }
         float t[GGML_METAL_REL_ATTN_MAX_R] = { 0.0f };
         if (args.rb) {
-            const float wv = p < args.n_pw && lane < args.n_rel ? ((device const float *) (w + p*args.nb_w1))[lane] : 0.0f;
+            const float wv = (uint) p < (uint) args.n_pw && lane < args.n_rel ? ((device const float *) (w + p*args.nb_w1))[lane] : 0.0f;
             FOR_UNROLL (int h = 0; h < GGML_METAL_REL_ATTN_MAX_R; ++h) if (h < R) {
                 t[h] = simd_sum(wv*rh[h]);
             }

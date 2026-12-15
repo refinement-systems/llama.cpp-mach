@@ -8,6 +8,9 @@ extern "C" {
 
 typedef struct ggml_metal_op * ggml_metal_op_t;
 
+struct ggml_backend_buffer;
+bool ggml_backend_buffer_is_metal(struct ggml_backend_buffer * buffer);
+
 struct ggml_metal_fusion; // forward decl (ggml-metal-device.h)
 
 ggml_metal_op_t ggml_metal_op_init(

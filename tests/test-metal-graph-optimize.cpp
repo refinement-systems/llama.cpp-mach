@@ -185,7 +185,7 @@ static bool encoder_fuses_mul_mat_add(bool weight_res) {
 
     const int idxs[] = { 0, 1 };
     int n_fused = 1;
-    const ggml_metal_fusion * fusion = ggml_metal_fusion_next(gf, idxs, 2, 0, GGML_METAL_FUSION_FULL, &n_fused);
+    const ggml_metal_fusion * fusion = ggml_metal_fusion_next(gf, idxs, 2, 0, gf->n_nodes, GGML_METAL_FUSION_FULL, &n_fused);
     const bool fused = fusion != nullptr && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MUL_MAT_ADD;
     ggml_free(ctx_gf);
 
@@ -273,13 +273,117 @@ static bool check_chained_pack_reader() {
     return report_reader("reader of a chained MUL_MAT+ADD sum", packed, after);
 }
 
+// a T == 1 depth mix graph (RMS_NORM -> CONCAT -> MUL_MAT -> SOFT_MAX -> CONT -> MUL_MAT) in Metal buffers, optionally
+// with a quantization src scale on the first matmul that the matcher must reject
+static ggml_cgraph * build_depth_mix_graph(ggml_context ** out_ctx, ggml_context ** out_ctx_gf, ggml_backend_buffer_t * out_buf, bool scaled) {
+    const int64_t n = 256;
+    ggml_init_params params = { n_tensors*ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    ggml_tensor * stack  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 4);
+    ggml_tensor * cur    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
+    ggml_tensor * query  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
+    ggml_tensor * norm   = ggml_rms_norm(ctx, cur, 1e-6f);
+    ggml_tensor * states = ggml_concat(ctx, stack, norm, 1);
+    ggml_tensor * mm1;
+    if (scaled) {
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        mm1 = ggml_mul_mat_ext(ctx, states, query, scale, nullptr);
+    } else {
+        mm1 = ggml_mul_mat(ctx, states, query);
+    }
+    ggml_tensor * sm  = ggml_soft_max_ext(ctx, mm1, nullptr, 1.0f/sqrtf((float) n), 0.0f);
+    ggml_tensor * ct  = ggml_cont(ctx, ggml_transpose(ctx, states));
+    ggml_tensor * out = ggml_mul_mat(ctx, sm, ct);
+
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU));
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+
+    ggml_init_params params_gf = { ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx_gf = ggml_init(params_gf);
+    ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+    ggml_build_forward_expand(gf, out);
+
+    *out_ctx    = ctx;
+    *out_ctx_gf = ctx_gf;
+    *out_buf    = buf;
+    return gf;
+}
+
+// a fusion matched in FULL mode must not cross the end of the command buffer, and the splitter must move a boundary
+// that falls inside a fused group to its end (ADV-03)
+static bool check_depth_mix_cb_boundary() {
+    ggml_context * ctx = nullptr;
+    ggml_context * ctx_gf = nullptr;
+    ggml_backend_buffer_t buf = nullptr;
+    ggml_cgraph * gf = build_depth_mix_graph(&ctx, &ctx_gf, &buf, false);
+
+    std::vector<int> idxs;
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        if (!ggml_op_is_empty(gf->nodes[i]->op)) {
+            idxs.push_back(i);
+        }
+    }
+
+    int n_fused = 0;
+    const ggml_metal_fusion * full = ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), 0, gf->n_nodes,
+            GGML_METAL_FUSION_FULL, &n_fused);
+    const bool fused_full = full != nullptr && ggml_metal_fusion_get_id(full) == GGML_METAL_FUSION_DEPTH_MIX && n_fused > 1;
+
+    // a command-buffer end inside the fusion span must reject it instead of crossing the boundary
+    int n_cut = 0;
+    const ggml_metal_fusion * cut = ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), 0, 4,
+            GGML_METAL_FUSION_FULL, &n_cut);
+    const bool cut_rejected = cut == nullptr;
+
+    // the splitter moves a boundary that falls inside the fusion to its end
+    const int split = ggml_metal_fusion_split(gf, 0, 4);
+    const bool split_after_fusion = split == gf->n_nodes;
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx_gf);
+    ggml_free(ctx);
+
+    const bool ok = fused_full && cut_rejected && split_after_fusion;
+    std::printf("depth_mix fusion: matched %d, rejected at CB end %d, splitter moved to fusion end %d (expected 1, 1, 1): %s\n",
+        fused_full, cut_rejected, split_after_fusion, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+// a MUL_MAT carrying a quantization src scale must not be folded into the depth mix fusion (ADV-06)
+static bool check_depth_mix_scaled_rejected() {
+    ggml_context * ctx = nullptr;
+    ggml_context * ctx_gf = nullptr;
+    ggml_backend_buffer_t buf = nullptr;
+    ggml_cgraph * gf = build_depth_mix_graph(&ctx, &ctx_gf, &buf, true);
+
+    std::vector<int> idxs;
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        if (!ggml_op_is_empty(gf->nodes[i]->op)) {
+            idxs.push_back(i);
+        }
+    }
+
+    int n_fused = 0;
+    const ggml_metal_fusion * fusion = ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), 0, gf->n_nodes,
+            GGML_METAL_FUSION_FULL, &n_fused);
+    const bool rejected = fusion == nullptr || ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_DEPTH_MIX;
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx_gf);
+    ggml_free(ctx);
+
+    std::printf("depth_mix with a scaled MUL_MAT rejected %d (expected 1): %s\n", rejected, rejected ? "OK" : "FAIL");
+    return rejected;
+}
+
 int main() {
     const std::vector<device_case> devices = {
         { "native simdgroup matrices",       true,  true },
         { "probed or no simdgroup matrices", false, true },
     };
     const int failures = run_pack_cases(devices) + (check_chained_pack_reader() ? 0 : 1) + run_row_independent_pack_cases() +
-        (check_encoder_skips_weight_residual() ? 0 : 1);
+        (check_encoder_skips_weight_residual() ? 0 : 1) + (check_depth_mix_cb_boundary() ? 0 : 1) +
+        (check_depth_mix_scaled_rejected() ? 0 : 1);
 
     return failures == 0 ? 0 : 1;
 }

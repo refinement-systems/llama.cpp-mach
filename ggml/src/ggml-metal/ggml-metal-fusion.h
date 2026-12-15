@@ -91,12 +91,15 @@ int  ggml_metal_fusion_info_stats_get  (const struct ggml_metal_fusion_info * fi
 void ggml_metal_fusion_info_labels_init(      struct ggml_metal_fusion_info * finfo);
 
 // compute phase: longest fusion starting at idx (a position in node_idxs) that matches in `mode` on a device with
-// props. returns the matching pattern (nullptr if no fusion) and sets *n_out to the number of nodes consumed.
+// props. i_end is the raw node index one past the last node of the command buffer being encoded (gf->n_nodes in the
+// optimize phase): no matched span may cross it. returns the matching pattern (nullptr if no fusion) and sets *n_out
+// to the number of nodes consumed.
 const ggml_metal_fusion * ggml_metal_fusion_next(
         const struct ggml_cgraph * gf,
         const int * node_idxs,
         int n_idxs,
         int idx,
+        int i_end,
         ggml_metal_fusion_mode mode,
         int * n_out);
 
@@ -132,7 +135,7 @@ typedef struct ggml_metal_trellis_epi {
     float   sb[4];
 } ggml_metal_trellis_epi;
 
-bool ggml_metal_trellis_epi_match(const struct ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode, ggml_metal_trellis_epi * epi);
+bool ggml_metal_trellis_epi_match(const struct ggml_cgraph * gf, int i, int i_end, ggml_metal_fusion_mode mode, ggml_metal_trellis_epi * epi);
 
 // a loop controller at raw node i, one token: [CONT -> RESHAPE -> RESHAPE (cur), VIEW] [CONT -> RESHAPE -> RESHAPE (msg)]
 // CONCAT -> RMS_NORM -> RESHAPE -> MUL_MAT(down) -> MUL_MAT(forget) -> TANH -> MUL(cur) -> SUB(cur), MUL_MAT(gain) -> TANH ->
@@ -151,13 +154,13 @@ typedef struct ggml_metal_loop_ctrl {
     float   eps;
 } ggml_metal_loop_ctrl;
 
-bool ggml_metal_loop_ctrl_match(const struct ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode, ggml_metal_loop_ctrl * lc);
+bool ggml_metal_loop_ctrl_match(const struct ggml_cgraph * gf, int i, int i_end, ggml_metal_fusion_mode mode, ggml_metal_loop_ctrl * lc);
 
 // the loop controllers one after another from raw node i, views between them, that read none of each other's memory: their
 // first kernels can run together, then their second kernels; returns their count (0 if there is no controller at i) and
 // the raw nodes they span in n_raw
 #define GGML_METAL_LOOP_CTRL_MAX 4
-int ggml_metal_loop_ctrl_group_match(const struct ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode, ggml_metal_loop_ctrl * lcs, int * n_raw);
+int ggml_metal_loop_ctrl_group_match(const struct ggml_cgraph * gf, int i, int i_end, ggml_metal_fusion_mode mode, ggml_metal_loop_ctrl * lcs, int * n_raw);
 
 // a depth mix at raw node i, one token: [RMS_NORM(cur) ->] CONCAT(stack, cur) -> MUL_MAT(query) -> SOFT_MAX -> TRANSPOSE ->
 // CONT -> MUL_MAT, dst[i*Q + q] = sum_b softmax_b(scale states_b . query_q) states_b[i], with one query the tail
@@ -177,7 +180,7 @@ typedef struct ggml_metal_depth_mix {
     float eps_tail;
 } ggml_metal_depth_mix;
 
-bool ggml_metal_depth_mix_match(const struct ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode, ggml_metal_depth_mix * dm);
+bool ggml_metal_depth_mix_match(const struct ggml_cgraph * gf, int i, int i_end, ggml_metal_fusion_mode mode, ggml_metal_depth_mix * dm);
 
 // one-token attention with a bias per cell taken from a table at the cell's relative position, at raw node i, in any
 // order: CONT(PERMUTE(tab)) -> GET_ROWS(pos) -> RESHAPE -> PERMUTE -> CPY -> ADD(mask), MUL_MAT(k, q),
@@ -206,17 +209,17 @@ typedef struct ggml_metal_rel_attn {
     float scale;
 } ggml_metal_rel_attn;
 
-bool ggml_metal_rel_attn_match(const struct ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode, ggml_metal_rel_attn * ra);
+bool ggml_metal_rel_attn_match(const struct ggml_cgraph * gf, int i, int i_end, ggml_metal_fusion_mode mode, ggml_metal_rel_attn * ra);
 
 // PAD -> MUL_MAT -> SUB at raw node i, a bias table read only by a ggml_metal_rel_attn that computes it itself: nothing to run
-bool ggml_metal_rel_bias_match(const struct ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode);
+bool ggml_metal_rel_bias_match(const struct ggml_cgraph * gf, int i, int i_end, ggml_metal_fusion_mode mode);
 
 // SIGMOID(a) at raw node i -> MUL(sigmoid, b) -> a dense one-token trellis matmul of the product, views between: the matmul
 // computes sigmoid(a)*b in its input phase and the two nodes run nothing; returns the raw index of the matmul, -1 if none
-int ggml_metal_trellis_gate_in_at(const struct ggml_cgraph * gf, int i, const struct ggml_tensor ** a, const struct ggml_tensor ** b);
+int ggml_metal_trellis_gate_in_at(const struct ggml_cgraph * gf, int i, int i_end, const struct ggml_tensor ** a, const struct ggml_tensor ** b);
 
 // the same from the matmul at raw node i: true if its input is such a product, with a and b
-bool ggml_metal_trellis_gate_in(const struct ggml_cgraph * gf, int i, const struct ggml_tensor ** a, const struct ggml_tensor ** b);
+bool ggml_metal_trellis_gate_in(const struct ggml_cgraph * gf, int i, int i_end, const struct ggml_tensor ** a, const struct ggml_tensor ** b);
 
 // the dense one-token trellis matmuls after the one at raw node i that read only tensors ready before i, up to the first
 // other trellis matmul or i_end: their main kernels can run with the one of i; FULL also checks that the nodes from i

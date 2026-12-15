@@ -861,6 +861,13 @@ ggml_metal_event_t ggml_metal_get_ev_cpy(ggml_metal_t ctx) {
 }
 
 void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
+    // test/ablation override: GGML_METAL_N_CB forces the number of extra command-buffer threads
+    {
+        const char * val = getenv("GGML_METAL_N_CB");
+        if (val) {
+            n_cb = atoi(val);
+        }
+    }
     // when fusion stats are collected the graph must be encoded by a single thread so the
     // counters are race-free; override whatever the caller requested
     if (ggml_metal_fusion_info_stats(ctx->finfo)) {
