@@ -7946,31 +7946,62 @@ struct ggml_metal_trellis_launch {
     int  n_units;
     int  rs;
     int  ks;
+    int  pm;
+    int  mv_bits;
+    int  mv_flags;
 };
 
-// threadgroup memory of kernel_trellis_mv: the table, the row partials of nbd bands of tpb threads and their chunk sums
-static size_t ggml_metal_trellis_mv_smem(int nbd, int tpb) {
-    return GGML_PAD((256 + nbd*16*(tpb + 1) + nbd*16*std::max(1, tpb/16))*sizeof(float), 16);
+// threadgroup memory of kernel_trellis_mv: the LUT table plus optional k-split reduction scratch
+static constexpr int TRELLIS_MV_LUT_FLOATS = 256;
+
+static size_t ggml_metal_trellis_mv_smem(int rs, int ks) {
+    const int sr_floats = ks > 1 ? rs*ks*16 : 0;
+    return std::max<size_t>(16, GGML_PAD((TRELLIS_MV_LUT_FLOATS + sr_floats)*sizeof(float), 16));
 }
 
-static const int ggml_metal_trellis_paths[3] = { GGML_METAL_TRELLIS_PATH_HASH, GGML_METAL_TRELLIS_PATH_VHASH, GGML_METAL_TRELLIS_PATH_ANY };
+struct ggml_metal_trellis_desc_info {
+    int pm;
+    int fixed_bits;
+    int colg_flags;
+};
 
-// the decode paths of the matrices of desc, every path when the host cannot read it
-static int ggml_metal_trellis_paths_used(const ggml_tensor * desc) {
+// the decode paths and uniform properties of the matrices of desc, conservative when the host cannot read it
+static ggml_metal_trellis_desc_info ggml_metal_trellis_desc_analyze(const ggml_tensor * desc) {
     ggml_backend_buffer_t buf = desc->view_src ? desc->view_src->buffer : desc->buffer;
-    if (!buf || !desc->data || !ggml_metal_buffer_is_shared((ggml_metal_buffer_t) buf->context)) {
-        return GGML_METAL_TRELLIS_PATH_HASH | GGML_METAL_TRELLIS_PATH_VHASH | GGML_METAL_TRELLIS_PATH_ANY;
+    if (!buf || !desc->data || !ggml_metal_buffer_is_shared((ggml_metal_buffer_t) buf->context) || desc->ne[1] <= 0) {
+        return {
+            GGML_METAL_TRELLIS_PATH_HASH | GGML_METAL_TRELLIS_PATH_VHASH | GGML_METAL_TRELLIS_PATH_ANY | GGML_METAL_TRELLIS_PATH_NVFP4,
+            0,
+            0,
+        };
     }
-    int pm = 0;
+    int  pm         = 0;
+    int  fixed_bits = -1;
+    bool all_colg   = true;
+    bool none_colg  = true;
     for (int64_t i = 0; i < desc->ne[1]; ++i) {
         const int32_t * d = (const int32_t *) ((const char *) desc->data + i*desc->nb[1]);
         pm |= d[0] == GGML_TRELLIS_KIND_VHASH && d[1] >= 2 && d[1] <= 10 ? GGML_METAL_TRELLIS_PATH_VHASH :
-              d[0] == GGML_TRELLIS_KIND_HASH  && d[1] >= 1 && d[1] <= 4  ? GGML_METAL_TRELLIS_PATH_HASH : GGML_METAL_TRELLIS_PATH_ANY;
+              d[0] == GGML_TRELLIS_KIND_HASH  && d[1] >= 1 && d[1] <= 4  ? GGML_METAL_TRELLIS_PATH_HASH  :
+              d[0] == GGML_TRELLIS_KIND_NVFP4                            ? GGML_METAL_TRELLIS_PATH_NVFP4 :
+                                                                           GGML_METAL_TRELLIS_PATH_ANY;
+        if (fixed_bits == -1) {
+            fixed_bits = d[1] > 0 ? d[1] : 0;
+        } else if (fixed_bits != d[1]) {
+            fixed_bits = 0;
+        }
+        all_colg  &= (d[6] == 1);
+        none_colg &= (d[6] == 0);
     }
-    return pm;
+    const int colg_flags = all_colg  ? GGML_METAL_TRELLIS_MV_COLG_ON  :
+                           none_colg ? GGML_METAL_TRELLIS_MV_COLG_OFF : 0;
+    return { pm, fixed_bits > 0 ? fixed_bits : 0, colg_flags };
 }
 
 static ggml_metal_trellis_launch ggml_metal_trellis_mm_launch(ggml_metal_op_t ctx, const ggml_tensor * op) {
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+    const int64_t n_cores = ggml_metal_device_est_gpu_cores(props_dev->device_id);
+
     const ggml_tensor * desc  = op->src[1];
     const ggml_tensor * x     = op->src[6];
     const ggml_tensor * ids   = op->src[7];
@@ -8005,23 +8036,43 @@ static ggml_metal_trellis_launch ggml_metal_trellis_mm_launch(ggml_metal_op_t ct
     // one slot per unit: the tile kernel, a thread per tile of a band (up to 256) and bands per threadgroup until the
     // threads fill whole simdgroups; more: a simdgroup per strip of 16 rows, split over k until the grid has enough
     const bool mv = ns == 1 && !mapped;
+    const ggml_metal_trellis_desc_info dinfo = ggml_metal_trellis_desc_analyze(desc);
+    const int  pm       = dinfo.pm;
+    const int  mv_bits  = (pm == GGML_METAL_TRELLIS_PATH_HASH || pm == GGML_METAL_TRELLIS_PATH_VHASH) ? dinfo.fixed_bits : 0;
+    const int  mv_flags = (ids ? GGML_METAL_TRELLIS_MV_HAS_IDS : 0) |
+                          (rbs ? GGML_METAL_TRELLIS_MV_HAS_RBS : 0) |
+                          dinfo.colg_flags;
     int rs = 1;
     int ks = 1;
     if (mv) {
         int max_th = 512;
-        for (int path : ggml_metal_trellis_paths) {
-            auto pipeline = ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mv", 0, 0, path);
+        if (pm) {
+            auto pipeline = ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mv", mv_bits, mv_flags, pm);
             max_th = std::min(max_th, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
         }
-        ks = std::min(Nb, 256);
-        while ((rs*ks) % 32 != 0 && 2*rs*ks <= max_th && rs < Mb) {
+        const int64_t strips    = (int64_t) Mb*n_units*n_part;
+        const int64_t mv_target = 8*n_cores;
+        // adaptive simdgroups per threadgroup: enough strips for the GPU keeps 2, fewer strips widen the
+        // intra-threadgroup split up to 8; row splitting stays capped at 2 so the grid still fills the GPU
+        const int target_sg = strips >= 6*n_cores ? 2 : (strips >= 3*n_cores ? 4 : 8);
+        const int max_sg    = std::min(target_sg, std::max(1, max_th/32));
+        const int max_rs    = std::min(2, max_sg);
+        while (2*ks <= max_sg && 2*ks <= Nb/8 && strips*ks < mv_target) {
+            ks *= 2;
+        }
+        while (2*rs*ks <= max_sg && 2*rs <= max_rs && 2*rs <= Mb) {
             rs *= 2;
         }
-        while (rs*ks > max_th || ggml_metal_trellis_mv_smem(rs, ks) > 32768) {
+        while (2*rs*ks <= max_sg && 2*ks <= Nb && strips*ks < mv_target) {
+            ks *= 2;
+        }
+        while (32*rs*ks > max_th || ggml_metal_trellis_mv_smem(rs, ks) > 32768) {
             if (rs > 1) {
                 rs /= 2;
-            } else {
+            } else if (ks > 1) {
                 ks /= 2;
+            } else {
+                break;
             }
         }
     } else {
@@ -8069,7 +8120,7 @@ static ggml_metal_trellis_launch ggml_metal_trellis_mm_launch(ggml_metal_op_t ct
         /*.o_map   =*/ scr.o_map,
     };
 
-    return { args, scr, mapped, mv, n_units, rs, ks };
+    return { args, scr, mapped, mv, n_units, rs, ks, pm, mv_bits, mv_flags };
 }
 
 // the input rotation of a trellis matmul into its scratch; with a gate (ga, gb), the input is sigmoid(ga)*gb
@@ -8123,14 +8174,10 @@ static void ggml_metal_trellis_mm_main(ggml_metal_op_t ctx, const ggml_tensor * 
     };
 
     if (tl.mv) {
-        // a pipeline per decode path that a matrix of op takes: the units of the other paths return at once
-        const int pm = ggml_metal_trellis_paths_used(op->src[1]);
-        for (int path : ggml_metal_trellis_paths) {
-            if (!(pm & path)) {
-                continue;
-            }
-            encode(ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mv", 0, 0, path),
-                    ggml_metal_trellis_mv_smem(tl.rs, tl.ks), tl.rs*tl.ks);
+        // single unified dispatch covering every decode path active in op's descriptor bitmask
+        if (tl.pm) {
+            encode(ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mv", tl.mv_bits, tl.mv_flags, tl.pm),
+                    ggml_metal_trellis_mv_smem(tl.rs, tl.ks), 32*tl.rs*tl.ks);
         }
     } else {
         encode(ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mm", args.ns, 0, 0),
