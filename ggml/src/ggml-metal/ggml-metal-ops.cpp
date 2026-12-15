@@ -7932,6 +7932,7 @@ struct ggml_metal_trellis_launch {
     ggml_metal_trellis_scr scr;
     bool mapped;
     bool mv;
+    bool mma;
     int  n_units;
     int  rs;
     int  ks;
@@ -8018,9 +8019,13 @@ static ggml_metal_trellis_launch ggml_metal_trellis_mm_launch(ggml_metal_op_t ct
     const ggml_metal_trellis_scr scr = ggml_metal_trellis_mm_scr(op);
 
     // a unit is one expert and up to ns of its slots: one slot per unit at one token, sorted expert lists for more
-    const bool mapped = ids && op->ne[2] > 1;
+    const bool mapped  = ids && op->ne[2] > 1;
+    const bool has_mma = props_dev->has_simdgroup_mm;
+    const bool mma     = has_mma && ((!mapped && !ids && n_slot >= 16) || (mapped && n_slot >= 2*n_exp));
     int ns = 1;
-    if (mapped) {
+    if (mma) {
+        ns = 32;
+    } else if (mapped) {
         ns = n_slot >= 4*n_exp ? 8 : n_slot >= n_exp ? 4 : 2;
     } else if (!ids) {
         while (ns < GGML_METAL_TRELLIS_NS && ns < n_slot) {
@@ -8040,7 +8045,10 @@ static ggml_metal_trellis_launch ggml_metal_trellis_mm_launch(ggml_metal_op_t ct
                           dinfo.colg_flags;
     int rs = 1;
     int ks = 1;
-    if (mv) {
+    if (mma) {
+        rs = 4;
+        ks = 1;
+    } else if (mv) {
         int max_th = 512;
         if (pm) {
             auto pipeline = ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mv", mv_bits, mv_flags, pm);
@@ -8072,13 +8080,17 @@ static ggml_metal_trellis_launch ggml_metal_trellis_mm_launch(ggml_metal_op_t ct
             }
         }
     } else {
-        auto pipeline = ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mm", ns, 0, 0);
-        const int64_t strips = (int64_t) Mb*n_units*n_part;
-        const int     max_sg = std::min(8, std::max(1, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)/32));
-        while (2*ks <= max_sg && 2*ks <= Nb/4 && strips*ks < 4096) {
+        GGML_ASSERT((uint64_t) n_slot*n_part*n <= UINT32_MAX);
+        auto pipeline = ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mm", ns, 0, pm);
+        const int64_t strips    = (int64_t) Mb*n_units*n_part;
+        const int64_t mm_target = 512*n_cores;
+        const int target_sg = strips >= 6*n_cores ? 2 : (strips >= 3*n_cores ? 4 : 8);
+        const int max_sg    = std::min(target_sg, std::max(1, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)/32));
+        const int max_rs    = std::min(2, max_sg);
+        while (2*ks <= max_sg && 2*ks <= Nb/4 && strips*ks < mm_target) {
             ks *= 2;
         }
-        while (2*rs*ks <= max_sg && 2*rs <= Mb) {
+        while (2*rs*ks <= max_sg && 2*rs <= max_rs && 2*rs <= Mb) {
             rs *= 2;
         }
     }
@@ -8116,7 +8128,7 @@ static ggml_metal_trellis_launch ggml_metal_trellis_mm_launch(ggml_metal_op_t ct
         /*.o_map   =*/ scr.o_map,
     };
 
-    return { args, scr, mapped, mv, n_units, rs, ks, pm, mv_bits, mv_flags };
+    return { args, scr, mapped, mv, mma, n_units, rs, ks, pm, mv_bits, mv_flags };
 }
 
 // the input rotation of a trellis matmul into its scratch; with a gate (ga, gb), the input is sigmoid(ga)*gb
@@ -8175,9 +8187,15 @@ static void ggml_metal_trellis_mm_main(ggml_metal_op_t ctx, const ggml_tensor * 
             encode(ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mv", tl.mv_bits, tl.mv_flags, tl.pm),
                     ggml_metal_trellis_mv_smem(tl.rs, tl.ks), 32*tl.rs*tl.ks);
         }
+    } else if (tl.mma) {
+        const size_t smem = GGML_PAD((256 + 32 + 1024 + 1024)*sizeof(float), 16);
+        const int mma_flags = tl.mv_flags & (GGML_METAL_TRELLIS_MV_HAS_RBS | GGML_METAL_TRELLIS_MV_COLG_ON | GGML_METAL_TRELLIS_MV_COLG_OFF);
+        encode(ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mm_mma", tl.mv_bits, mma_flags, tl.pm),
+                smem, 128);
     } else {
-        encode(ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mm", args.ns, 0, 0),
-                GGML_PAD((256 + tl.rs*tl.ks*args.ns*16)*sizeof(float), 16), 32*tl.rs*tl.ks);
+        const int sr_floats = tl.ks > 1 ? tl.rs*tl.ks*args.ns*16 : 0;
+        encode(ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mm", args.ns, 0, tl.pm),
+                GGML_PAD((256 + sr_floats)*sizeof(float), 16), 32*tl.rs*tl.ks);
     }
 }
 
