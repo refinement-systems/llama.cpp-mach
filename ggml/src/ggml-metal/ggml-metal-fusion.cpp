@@ -986,8 +986,8 @@ static int ggml_metal_trellis_match_conv(const ggml_cgraph * gf, int k, const gg
     return k;
 }
 
-// the MoE epilogue of the one-token matmul at node i: VIEW(gate) -> situ for gate_up, or MUL(weights) -> one VIEW per
-// slot -> ADD chain [-> short conv] for down; returns the raw node after it, or 0
+// the MoE epilogue of the matmul at node i: VIEW(gate) -> situ for gate_up (n_tok >= 1), or MUL(weights) -> one VIEW per
+// slot -> ADD chain [-> short conv when n_tok == 1] for down; returns the raw node after it, or 0
 static int ggml_metal_trellis_match_moe(const ggml_cgraph * gf, int i, ggml_metal_trellis_epi * epi, const ggml_tensor ** last) {
     const ggml_tensor * tm = gf->nodes[i];
 
@@ -995,8 +995,9 @@ static int ggml_metal_trellis_match_moe(const ggml_cgraph * gf, int i, ggml_meta
     const int64_t m       = ggml_get_op_params_i32(tm, 0);
     const int     n_part  = ggml_get_op_params_i32(tm, 1);
     const int64_t n_used  = tm->ne[1];
+    const int64_t n_tok   = tm->ne[2];
     const int64_t blk     = ggml_metal_trellis_blk_out(tm);
-    if (tm->ne[2] != 1 || tm->ne[3] != 1 || tm->type != GGML_TYPE_F32 || m % blk != 0 || tm->ne[0] != m*n_part) {
+    if (n_tok < 1 || tm->ne[3] != 1 || tm->type != GGML_TYPE_F32 || m % blk != 0 || tm->ne[0] != m*n_part) {
         return 0;
     }
 
@@ -1020,7 +1021,8 @@ static int ggml_metal_trellis_match_moe(const ggml_cgraph * gf, int i, ggml_meta
         };
         auto is_part = [&](const ggml_tensor * v, int p) {
             return v->src[0] == tm && v->view_src == tm && v->view_offs == (size_t) (p*m)*sizeof(float) && v->ne[0] == m &&
-                v->ne[1] == n_used && v->ne[2] == 1 && v->ne[3] == 1 && v->nb[1] == tm->nb[1];
+                v->ne[1] == n_used && v->ne[2] == n_tok && v->ne[3] == 1 && v->nb[1] == tm->nb[1] &&
+                (n_tok == 1 || v->nb[2] == tm->nb[2]);
         };
         const ggml_tensor * out = nd[10];
         if (!is_part(nd[0], 0) || !is_part(nd[6], 1) || ggml_get_unary_op(nd[2]) != GGML_UNARY_OP_TANH ||
@@ -1028,7 +1030,7 @@ static int ggml_metal_trellis_match_moe(const ggml_cgraph * gf, int i, ggml_meta
             nd[1]->src[0] != nd[0] || nd[2]->src[0] != nd[1] || nd[3]->src[0] != nd[2] || nd[4]->src[0] != nd[0] ||
             !is_mul_of(nd[5], nd[3], nd[4]) || nd[7]->src[0] != nd[6] || nd[8]->src[0] != nd[7] || nd[9]->src[0] != nd[8] ||
             !is_mul_of(out, nd[5], nd[9]) || !ggml_is_contiguous(out) || out->ne[0] != m || out->ne[1] != n_used ||
-            out->ne[2] != 1 || out->ne[3] != 1) {
+            out->ne[2] != n_tok || out->ne[3] != 1) {
             return 0;
         }
         const int sk[4] = { 1, 3, 7, 9 };
@@ -1059,20 +1061,23 @@ static int ggml_metal_trellis_match_moe(const ggml_cgraph * gf, int i, ggml_meta
     epi->flags = GGML_METAL_TRELLIS_EPI_COMB;
     epi->ew    = rm.weights;
     epi->ew_s1 = (int) (rm.weights->nb[1]/sizeof(float));
+    epi->ew_s2 = (int) (rm.weights->nb[2]/sizeof(float));
     *last = sum;
 
-    // the short conv of the sum, with the view of its past [VIEW] ahead of RESHAPE -> TRANSPOSE -> CONCAT
-    int kc = k;
-    if (kc < n_nodes && gf->nodes[kc]->op == GGML_OP_VIEW && gf->nodes[kc]->view_src != sum) {
-        kc++;
-    }
-    if (kc + 2 < n_nodes && gf->nodes[kc]->op == GGML_OP_RESHAPE && gf->nodes[kc]->src[0] == sum &&
-        gf->nodes[kc + 1]->op == GGML_OP_TRANSPOSE && gf->nodes[kc + 1]->src[0] == gf->nodes[kc] &&
-        (kc == k || gf->nodes[kc + 2]->src[0] == gf->nodes[k])) {
-        const int k1 = ggml_metal_trellis_match_conv(gf, kc + 2, sum, epi);
-        if (k1 > 0) {
-            *last = gf->nodes[k1 - 1];
-            k     = k1;
+    // the short conv of the sum (single-token decode only), with the view of its past [VIEW] ahead of RESHAPE -> TRANSPOSE -> CONCAT
+    if (n_tok == 1) {
+        int kc = k;
+        if (kc < n_nodes && gf->nodes[kc]->op == GGML_OP_VIEW && gf->nodes[kc]->view_src != sum) {
+            kc++;
+        }
+        if (kc + 2 < n_nodes && gf->nodes[kc]->op == GGML_OP_RESHAPE && gf->nodes[kc]->src[0] == sum &&
+            gf->nodes[kc + 1]->op == GGML_OP_TRANSPOSE && gf->nodes[kc + 1]->src[0] == gf->nodes[kc] &&
+            (kc == k || gf->nodes[kc + 2]->src[0] == gf->nodes[k])) {
+            const int k1 = ggml_metal_trellis_match_conv(gf, kc + 2, sum, epi);
+            if (k1 > 0) {
+                *last = gf->nodes[k1 - 1];
+                k     = k1;
+            }
         }
     }
 

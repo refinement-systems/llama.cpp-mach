@@ -495,11 +495,11 @@ kernel void kernel_trellis_rot_out(
     const int  blk  = args.blk_out;
     const int  r0   = tgpig.x*blk;
     const int  nb   = situ ? args.n_part : comb ? args.n_used : 1;
-    const int  sl   = situ ? (int) tgpig.y : (int) tgpig.y / args.n_part;
+    const int  sl   = situ ? (int) tgpig.y : comb ? (int) tgpig.y*args.n_used : (int) tgpig.y / args.n_part;
     const int  p1   = situ || comb ? 0 : (int) tgpig.y % args.n_part;
 
-    // block b: part b of slot sl (situ), slot b (combine) or part p1 of slot sl
-    #define TRELLIS_OUT_AT(b) trellis_out_at(args, desc, signs, scale, ids, io, scr, comb ? (b) : sl, situ ? (b) : p1)
+    // block b: part b of slot sl (situ), slot sl+b (combine) or part p1 of slot sl
+    #define TRELLIS_OUT_AT(b) trellis_out_at(args, desc, signs, scale, ids, io, scr, comb ? (sl + (b)) : sl, situ ? (b) : p1)
 
     if (args.rot_out > 1 && (nb > 1 || TRELLIS_OUT_AT(0).rot)) {
         const int radix = blk % 12 == 0 ? 12 : blk % 20 == 0 ? 20 : 1;
@@ -560,14 +560,14 @@ kernel void kernel_trellis_rot_out(
     }
 
     const bool rows = (F & (GGML_METAL_TRELLIS_EPI_L2 | GGML_METAL_TRELLIS_EPI_RMS)) != 0;
-    device float * out = (device float *) dst;
+    device float * out = (device float *) dst + (comb ? (int64_t) tgpig.y*m : 0);
 
     if (comb) {
         for (int i = tid; i < blk; i += nth) {
             const int r = r0 + i;
             float acc = 0.0f;
             for (int b = 0; b < nb; ++b) {
-                const float v = trellis_out_val(args, TRELLIS_OUT_AT(b), shm + b*blk, i, r)*ew[b*epi.ew_s1];
+                const float v = trellis_out_val(args, TRELLIS_OUT_AT(b), shm + b*blk, i, r)*ew[(int64_t) tgpig.y*epi.ew_s2 + b*epi.ew_s1];
                 acc = b == 0 ? v : acc + v;
             }
             const float o = trellis_epi_elem(epi, r, acc, past, cw, dyn, res, gate, state);
@@ -631,6 +631,110 @@ kernel void kernel_trellis_comb_epi(
         acc = b == 0 ? v : acc + v;
     }
     out[r] = trellis_epi_elem(epi, r, acc, past, cw, dyn, res, gate, state);
+}
+
+// shared-sv pre-FWHT combine: H(sum_{b in rot} (sc_b*w_b)*z_b) * sv + sum_{b in nvfp4} (sc_b*w_b)*z_b
+// runs 1 FWHT per (block, token) instead of n_used (3 KiB shm) and optionally applies T==1 conv/res epilogue
+kernel void kernel_trellis_rot_out_comb_sv(
+        constant ggml_metal_kargs_trellis_mm  & args,
+        constant ggml_metal_kargs_trellis_epi & epi,
+        device const int32_t * desc,
+        device const uchar   * signs,
+        device const float   * scale,
+        device const char    * ids,
+        device const char    * scr,
+        device       char    * dst,
+        device const float   * past,
+        device const float   * cw,
+        device const float   * dyn,
+        device const float   * res,
+        device const float   * gate,
+        device       float   * state,
+        device const float   * ew,
+        threadgroup  float   * shm [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tid  [[thread_index_in_threadgroup]],
+        ushort3 ntg3[[threads_per_threadgroup]]) {
+    const ushort nth  = ntg3.x;
+    const int    F    = FC_trellis_epi;
+    const int    m    = args.m;
+    const int    blk  = args.blk_out;
+    const int    r0   = (int) tgpig.x*blk;
+    const int    tok  = (int) tgpig.y;
+    const int    nb   = args.n_used;
+    const int    sl0  = tok*nb;
+
+    float cw_b[8];
+    bool  rot_b[8];
+    bool  any_rot = false;
+    bool  any_nv  = false;
+    for (int b = 0; b < nb; ++b) {
+        const int e = trellis_expert(args, ids, sl0 + b);
+        cw_b[b]  = scale[e]*ew[(int64_t) tok*epi.ew_s2 + b*epi.ew_s1];
+        rot_b[b] = desc[e*8] != TRELLIS_KIND_NVFP4;
+        any_rot |= rot_b[b];
+        any_nv  |= !rot_b[b];
+    }
+
+    device const float * z0 = (device const float *) (scr + args.o_z) + (int64_t) sl0*m + r0;
+
+    if (any_rot) {
+        const int radix = blk % 12 == 0 ? 12 : blk % 20 == 0 ? 20 : 1;
+        const int p2    = blk/radix;
+        #define TRELLIS_COMB_ROT_LOAD(idx) ({ \
+            const int _idx = (idx); \
+            float _v = 0.0f; \
+            for (int _b = 0; _b < nb; ++_b) { \
+                if (rot_b[_b]) { _v += cw_b[_b]*z0[(int64_t) _b*m + _idx]; } \
+            } \
+            _v; \
+        })
+        int h0 = 1;
+        if (p2 >= 64 && (nth & 31) == 0) {
+            const ushort lane = tid & 31;
+            const int    sg   = tid >> 5;
+            const int    nsg  = nth >> 5;
+            for (int base = sg*64; base < blk; base += nsg*64) {
+                const float v0 = trellis_fwht_sg32(TRELLIS_COMB_ROT_LOAD(base + lane), lane);
+                const float v1 = trellis_fwht_sg32(TRELLIS_COMB_ROT_LOAD(base + 32 + lane), lane);
+                shm[base + lane]      = v0 + v1;
+                shm[base + 32 + lane] = v0 - v1;
+            }
+            h0 = 64;
+        } else if (p2 >= 32 && (nth & 31) == 0) {
+            const ushort lane = tid & 31;
+            const int    sg   = tid >> 5;
+            const int    nsg  = nth >> 5;
+            for (int base = sg*32; base < blk; base += nsg*32) {
+                shm[base + lane] = trellis_fwht_sg32(TRELLIS_COMB_ROT_LOAD(base + lane), lane);
+            }
+            h0 = 32;
+        } else {
+            for (int i = tid; i < blk; i += nth) {
+                shm[i] = TRELLIS_COMB_ROT_LOAD(i);
+            }
+        }
+        #undef TRELLIS_COMB_ROT_LOAD
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        trellis_fwht_tg_tail(shm, blk, blk, radix, p2, h0, args.s_out, tid, nth);
+    }
+
+    device const uchar * sv  = signs + (int64_t) epi.sv_idx*(args.n/8 + m/8) + args.n/8;
+    device       float * out = (device float *) dst + (int64_t) tok*m;
+    for (int i = tid; i < blk; i += nth) {
+        const int r = r0 + i;
+        float acc = any_rot ? shm[i]*trellis_sign(sv, r) : 0.0f;
+        if (any_nv) {
+            for (int b = 0; b < nb; ++b) {
+                if (!rot_b[b]) {
+                    acc += cw_b[b]*z0[(int64_t) b*m + i];
+                }
+            }
+        }
+        out[r] = (F & ~GGML_METAL_TRELLIS_EPI_COMB)
+            ? trellis_epi_elem(epi, r, acc, past, cw, dyn, res, gate, state)
+            : acc;
+    }
 }
 
 // z = T xr for more than one token: one simdgroup per 16-row strip and k-split, a lane takes row lane/2 and 8 columns of each tile
