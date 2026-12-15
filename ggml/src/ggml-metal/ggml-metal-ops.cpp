@@ -749,6 +749,13 @@ static int ggml_metal_op_loop_ctrl(ggml_metal_op_t ctx, int idx) {
     if (n_ctrl == 0) {
         return 0;
     }
+    if (lcs[0].n_tok > 1 && !ggml_metal_device_get_props(ctx->dev)->has_bfloat) {
+        for (int k = 0; k < n_ctrl; ++k) {
+            if (lcs[k].wd->type == GGML_TYPE_BF16 || lcs[k].wf->type == GGML_TYPE_BF16 || lcs[k].wg->type == GGML_TYPE_BF16) {
+                return 0;
+            }
+        }
+    }
     for (int k = 0; k < n_ctrl; ++k) {
         ctx->count_fusions(GGML_METAL_FUSION_LOOP_CTRL);
     }
@@ -2932,7 +2939,8 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_t enc = ctx->enc;
 
     const bool collapse = op->src[0]->ne[0] == 1 && op->ne[0] == 1 && op->src[0]->type == op->type &&
-        !ggml_is_quantized(op->type) && op->src[0]->nb[1] == ggml_type_size(op->type) && op->nb[1] == ggml_type_size(op->type);
+        !ggml_is_quantized(op->type) && op->src[0]->nb[1] == ggml_type_size(op->type) && op->nb[1] == ggml_type_size(op->type) &&
+        (op->src[0]->ne[1] == op->ne[1] || ggml_is_contiguous(op));
 
     const int32_t  ne00 = collapse ? (int32_t) op->src[0]->ne[1] : (int32_t) op->src[0]->ne[0];
     const int32_t  ne01 = collapse ? (int32_t) op->src[0]->ne[2] : (int32_t) op->src[0]->ne[1];
@@ -8527,7 +8535,8 @@ int ggml_metal_op_trellis_mm(ggml_metal_op_t ctx, int idx) {
         const bool situ = epi.flags & GGML_METAL_TRELLIS_EPI_SITU;
         const bool comb = epi.flags & GGML_METAL_TRELLIS_EPI_COMB;
         const bool rows = epi.flags & (GGML_METAL_TRELLIS_EPI_L2 | GGML_METAL_TRELLIS_EPI_RMS);
-        const int sv_idx = (comb && !rows && !io && args.rot_out > 1 && n_used > 1 && n_part == 1 && n_tok > 1)
+        const int sv_idx = (comb && !rows && !io && args.rot_out > 1 && n_used > 1 &&
+            n_used <= GGML_METAL_MOE_REDUCE_MAX_EXPERTS && n_part == 1 && n_tok > 1)
             ? ggml_metal_trellis_sv_shared(desc, signs, args.n, m) : -1;
         ggml_metal_kargs_trellis_epi eargs = {
             /*.K        =*/ epi.K,
@@ -8552,7 +8561,7 @@ int ggml_metal_op_trellis_mm(ggml_metal_op_t ctx, int idx) {
 
         if (sv_idx >= 0) {
             // shared-sv pre-FWHT combine: 1 FWHT per (block, token) instead of n_used, plus post-add for any unrotated NVFP4 experts
-            auto pipeline = ggml_metal_library_get_pipeline_trellis(lib, "kernel_trellis_rot_out_comb_sv", 0, epi.flags, 0);
+            auto pipeline = ggml_metal_library_get_pipeline_trellis(lib, "kernel_trellis_rot_out_comb_sv", 0, 0, 0);
             ggml_metal_encoder_set_pipeline(enc, pipeline);
             ggml_metal_encoder_set_bytes   (enc, &args,  sizeof(args),  0);
             ggml_metal_encoder_set_bytes   (enc, &eargs, sizeof(eargs), 1);
@@ -8562,13 +8571,7 @@ int ggml_metal_op_trellis_mm(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer  (enc, bid_ids, 5);
             ggml_metal_encoder_set_buffer  (enc, bid_scr, 6);
             ggml_metal_encoder_set_buffer  (enc, bid_out, 7);
-            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.past),  8);
-            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.cw),    9);
-            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.dyn),   10);
-            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.res),   11);
-            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.gate),  12);
-            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.state), 13);
-            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.ew),    14);
+            ggml_metal_encoder_set_buffer  (enc, bid_or_out(epi.ew), 8);
             const int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
             ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD(args.blk_out*sizeof(float), 16), 0);
             ggml_metal_encoder_dispatch_threadgroups(enc, (m + args.blk_out - 1)/args.blk_out, n_tok, 1, nth, 1, 1);

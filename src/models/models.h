@@ -2731,6 +2731,7 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     void post_arch_tensors(llama_model_loader & ml) override;
+    void collect_arch_bf16_candidates(std::unordered_set<ggml_tensor *> & out) const override;
     void remap_arch_tensors(const std::unordered_map<ggml_tensor *, ggml_tensor *> & remap) override;
 
     int n_layer_phys() const override { return n_phys; }

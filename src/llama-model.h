@@ -1143,7 +1143,8 @@ struct llama_model {
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
 
-    // optional, rebind arch-owned tensor pointers after load-time lossless conversion
+    // optional, collect and rebind arch-owned tensor pointers for load-time lossless conversion
+    virtual void collect_arch_bf16_candidates(std::unordered_set<ggml_tensor *> &) const {}
     virtual void remap_arch_tensors(const std::unordered_map<ggml_tensor *, ggml_tensor *> &) {}
 
 protected:
