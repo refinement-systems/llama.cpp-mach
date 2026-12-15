@@ -168,6 +168,21 @@ static inline void trellis_hash8(uint A, uint B, uint a0, uint a1, threadgroup c
     wb = float4(w[4], w[5], w[6], w[7]);
 }
 
+// dual-pipe kind 0: wa from TG SRAM sl[], wb from L1D (float) t[] (0-ULP identical since sl[i] == (float) t[i])
+template <int B0>
+static inline void trellis_hash8_dual(uint A, uint B, uint a0, uint a1, threadgroup const float * sl, device const half * tl, thread float4 & wa, thread float4 & wb) {
+    const uint M = (A << 16) | (B >> 16);
+    float w[8];
+    FOR_UNROLL (int k = 0; k < 8; ++k) {
+        const int  sh  = k*B0;
+        const uint s   = sh <= 16 ? extract_bits(A, 16 - sh, 16) : extract_bits(M, 32 - sh, 16);
+        const uint idx = extract_bits(s*a0, 10, 6) + extract_bits(s*a1, 10, 6);
+        w[k] = k < 4 ? sl[idx] : (float) tl[idx];
+    }
+    wa = float4(w[0], w[1], w[2], w[3]);
+    wb = float4(w[4], w[5], w[6], w[7]);
+}
+
 // slot lists of the experts in use, cut into units of at most ns slots: [n_units, 3 pad, units (e, first, count, 0), sorted slots]
 kernel void kernel_trellis_map(
         constant ggml_metal_kargs_trellis_mm & args,
@@ -902,7 +917,8 @@ kernel void kernel_trellis_mm_mma(
     threadgroup float * sl     = shm;                            // [256] floats
     threadgroup int   * s_slot = (threadgroup int *) (shm + 256);// [32] ints
     threadgroup float * sa     = shm + 288;                      // [64 * 16] floats
-    threadgroup float * sb     = sa + 1024;                      // [32 * 16] floats
+    threadgroup float * sb0    = sa + 1024;                      // [32 * 16] floats (ping)
+    threadgroup float * sb1    = sb0 + 512;                      // [32 * 16] floats (pong)
 
     int e   = 0;
     int cnt = 1;
@@ -935,7 +951,9 @@ kernel void kernel_trellis_mm_mma(
     const int  bits = FC_trellis_epi ? FC_trellis_epi : d[1];
     const uint a0   = d[4];
     const uint a1   = d[5];
-    const bool colg = d[6] == 1;
+    const bool has_rbs = (FC_trellis_ns & GGML_METAL_TRELLIS_MV_HAS_RBS) != 0;
+    const bool colg = (FC_trellis_ns & GGML_METAL_TRELLIS_MV_COLG_ON)  ? true  :
+                      (FC_trellis_ns & GGML_METAL_TRELLIS_MV_COLG_OFF) ? false : (d[6] == 1);
     device const half * t = lut + (uint) d[3];
 
     if (kind == TRELLIS_KIND_HASH || kind == TRELLIS_KIND_VHASH) {
@@ -952,8 +970,8 @@ kernel void kernel_trellis_mm_mma(
 
     device const half  * g   = gamma + (int64_t) im*(Mb + Nb);
     device const uint  * cw  = codes + ((uint) d[2] >> 1);
-    device const float * rbr = rbs + (int64_t) (a*16 + ri)*args.n_rbs;
-    const int gw = args.n_rbs ? n/args.n_rbs : 1;
+    device const float * rbr = has_rbs ? rbs + (int64_t) (a*16 + ri)*args.n_rbs : nullptr;
+    const int gw = has_rbs ? n/args.n_rbs : 1;
 
     device const float * xr_base = (device const float *) (scr + args.o_xr);
     const int   bj      = tid >> 2;         // 0..31 slot index for cooperative sb load
@@ -971,39 +989,40 @@ kernel void kernel_trellis_mm_mma(
     }
 
 #define TRELLIS_MMA_GS(b) ((float) g[colg ? (b) : (a + (b) <= Nb - 1 ? Mb + Nb - 1 - (a + (b)) : Mb + Nb - 2 - (a + (b)))]* \
-        (args.n_rbs ? rbr[(16*(b))/gw] : 1.0f))
+        (has_rbs ? rbr[(16*(b))/gw] : 1.0f))
 
 #define TRELLIS_MMA_STEP(wa, wb, gs, b)                                                                \
     do {                                                                                               \
+        threadgroup float * sbc = ((b) & 1) ? sb1 : sb0;                                               \
         if (active) {                                                                                  \
             *(threadgroup float4 *) (sa_sg_f + ri*16 + ci + 0) = (wa)*(gs);                            \
             *(threadgroup float4 *) (sa_sg_f + ri*16 + ci + 4) = (wb)*(gs);                            \
         }                                                                                              \
-        *(threadgroup float4 *) (sb + bj*16 + bk4) = bj < cnt ? *(device const float4 *) (xr_base + xr_j_off + 16*(b)) : float4(0.0f); \
+        *(threadgroup float4 *) (sbc + bj*16 + bk4) = bj < cnt ? *(device const float4 *) (xr_base + xr_j_off + 16*(b)) : float4(0.0f); \
         threadgroup_barrier(mem_flags::mem_threadgroup);                                               \
         if (active) {                                                                                  \
             FOR_UNROLL (int ks = 0; ks < 16; ks += 8) {                                                \
                 simdgroup_float8x8 ma0, ma1, mb0, mb1;                                                 \
                 simdgroup_load(ma0, sa_sg_f + 0*16 + ks, 16, 0, true);                                 \
                 simdgroup_load(ma1, sa_sg_f + 8*16 + ks, 16, 0, true);                                 \
-                simdgroup_load(mb0, sb +  0*16 + ks, 16, 0, false);                                    \
-                simdgroup_load(mb1, sb +  8*16 + ks, 16, 0, false);                                    \
+                simdgroup_load(mb0, sbc +  0*16 + ks, 16, 0, false);                                   \
+                simdgroup_load(mb1, sbc +  8*16 + ks, 16, 0, false);                                   \
                 simdgroup_multiply_accumulate(mc[0][0], mb0, ma0, mc[0][0]);                           \
                 simdgroup_multiply_accumulate(mc[0][1], mb0, ma1, mc[0][1]);                           \
                 simdgroup_multiply_accumulate(mc[1][0], mb1, ma0, mc[1][0]);                           \
                 simdgroup_multiply_accumulate(mc[1][1], mb1, ma1, mc[1][1]);                           \
                 if (cnt > 16) {                                                                        \
                     simdgroup_float8x8 mb2, mb3;                                                       \
-                    simdgroup_load(mb2, sb + 16*16 + ks, 16, 0, false);                                \
-                    simdgroup_load(mb3, sb + 24*16 + ks, 16, 0, false);                                \
+                    simdgroup_load(mb2, sbc + 16*16 + ks, 16, 0, false);                               \
+                    simdgroup_load(mb3, sbc + 24*16 + ks, 16, 0, false);                               \
                     simdgroup_multiply_accumulate(mc[2][0], mb2, ma0, mc[2][0]);                       \
                     simdgroup_multiply_accumulate(mc[2][1], mb2, ma1, mc[2][1]);                       \
                     simdgroup_multiply_accumulate(mc[3][0], mb3, ma0, mc[3][0]);                       \
                     simdgroup_multiply_accumulate(mc[3][1], mb3, ma1, mc[3][1]);                       \
                 }                                                                                      \
             }                                                                                          \
+            simdgroup_barrier(mem_flags::mem_threadgroup);                                             \
         }                                                                                              \
-        threadgroup_barrier(mem_flags::mem_threadgroup);                                               \
     } while (0)
 
     if ((PM & (GGML_METAL_TRELLIS_PATH_VHASH | GGML_METAL_TRELLIS_PATH_ANY)) && kind == TRELLIS_KIND_VHASH) {
@@ -1058,7 +1077,7 @@ kernel void kernel_trellis_mm_mma(
                 v = (v << 16) | (v >> 16);                                                             \
                 const uint hi = simd_shuffle(v, (ushort) j0);                                          \
                 const uint lo = simd_shuffle(v, (ushort) j1);                                          \
-                trellis_hash8<B0>(trellis_win(hi, lo, o), lo << o, a0, a1, sl, wa, wb);                \
+                trellis_hash8_dual<B0>(trellis_win(hi, lo, o), lo << o, a0, a1, sl, t, wa, wb);        \
                 gs = TRELLIS_MMA_GS(b);                                                                \
             }                                                                                          \
             TRELLIS_MMA_STEP(wa, wb, gs, b);                                                           \
@@ -1113,6 +1132,7 @@ kernel void kernel_trellis_mm_mma(
 #undef TRELLIS_MMA_STEP
 
     // Epilogue: store each 8x16 tile via sa_sg_f (128 floats per sg) and write coalesced float4s to z
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     device float * z = (device float *) (scr + args.o_z);
     if (!active) {
         return;
