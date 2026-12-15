@@ -8251,8 +8251,9 @@ static void ggml_metal_trellis_mm_main(ggml_metal_op_t ctx, const ggml_tensor * 
                     ggml_metal_trellis_mv_smem(tl.rs, tl.ks), 32*tl.rs*tl.ks);
         }
     } else if (tl.mma) {
-        const size_t smem = GGML_PAD((256 + 32 + 1024 + 512)*sizeof(float), 16);
-        encode(ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mm_mma", 0, tl.mv_bits, tl.pm),
+        const size_t smem = GGML_PAD((256 + 32 + 1024 + 1024)*sizeof(float), 16);
+        const int mma_flags = tl.mv_flags & (GGML_METAL_TRELLIS_MV_HAS_RBS | GGML_METAL_TRELLIS_MV_COLG_ON | GGML_METAL_TRELLIS_MV_COLG_OFF);
+        encode(ggml_metal_library_get_pipeline_trellis(ctx->lib, "kernel_trellis_mm_mma", mma_flags, tl.mv_bits, tl.pm),
                 smem, 128);
     } else {
         const int sr_floats = tl.ks > 1 ? tl.rs*tl.ks*args.ns*16 : 0;

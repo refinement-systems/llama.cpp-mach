@@ -14988,6 +14988,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // SHARED_XR (uniform su across non-NVFP4 experts/parts, mv and mm_mma) + non-16B HASH & odd-d[2] NVFP4 offsets
     test_cases.emplace_back(new test_trellis_mm(1152, 2304, 2, 18, 8,  1, true, 768, 384,  3, 0, false, false, true));
     test_cases.emplace_back(new test_trellis_mm(1152, 2304, 2, 18, 8, 40, true, 768, 384, 10, 0, false, false, true));
+    // MMA dual-pipe HASH + COLG/HAS_RBS specialization coverage (nt=33, both colg=true and n_rbs=3)
+    test_cases.emplace_back(new test_trellis_mm(64, 96, 1, 0, 1, 33, true, 96, 64, 3, 3, false));
+    test_cases.emplace_back(new test_trellis_mm(64, 96, 1, 0, 1, 33, true, 96, 64, 3, 0, true));
+    test_cases.emplace_back(new test_trellis_mm(64, 96, 1, 0, 1, 33, true, 96, 64, 1, 3, true));
     for (int64_t nt : { 1, 4, 40 }) {
         test_cases.emplace_back(new test_trellis_mm(48, 48, 2, 9, 4, nt, true, 48, 48, -1, 0, false, false, false, true));
         test_cases.emplace_back(new test_trellis_mm(64, 96, 1, 0, 1, nt, true, 96, 64,  3, 0, false, false, false, true));
