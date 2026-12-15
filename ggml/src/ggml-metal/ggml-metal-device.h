@@ -319,6 +319,9 @@ enum ggml_metal_device_id {
 
 const char * ggml_metal_device_id_token(enum ggml_metal_device_id id);
 
+// estimated number of GPU cores of a device, used to size trellis and depth-mix dispatches
+int ggml_metal_device_est_gpu_cores(enum ggml_metal_device_id id);
+
 struct ggml_metal_device_props {
     int device;
     int device_phys;
