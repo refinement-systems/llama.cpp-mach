@@ -13245,10 +13245,9 @@ struct test_trellis_mm : public test_case {
                     b = (uint8_t) gen();
                 }
                 if (shared_su) {
-                    const size_t su_bytes  = (size_t) (n/8);
                     const size_t im_stride = (size_t) (n/8 + m/8);
                     for (int64_t im = 1; im < n_mat(); ++im) {
-                        memcpy(data.data() + im*im_stride, data.data(), su_bytes);
+                        memcpy(data.data() + im*im_stride, data.data(), im_stride);
                     }
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size());
@@ -13583,12 +13582,14 @@ struct test_trellis_moe_epi : public test_trellis_mm {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR9(m, n, n_exp, n_used, rot_in, rot_out, cfg, mode, conv);
+        return VARS_TO_STR9(m, n, n_exp, n_used, rot_in, rot_out, cfg, mode, conv) +
+               (n_tokens > 1 ? ",nt=" + std::to_string(n_tokens) : "") +
+               (!io ? ",io=0" : "") + (shared_su ? ",shared_sv=1" : "");
     }
 
-    test_trellis_moe_epi(int mode, int64_t n_exp, int64_t n_used, int cfg, int conv = 0)
-        : test_trellis_mm(mode == 0 ? 1152 : 2304, mode == 0 ? 2304 : 1152, mode == 0 ? 2 : 1, n_exp, n_used, 1, mode == 0,
-              mode == 0 ? 768 : 384, mode == 0 ? 384 : 768, cfg, 0, false, true),
+    test_trellis_moe_epi(int mode, int64_t n_exp, int64_t n_used, int cfg, int conv = 0, int64_t nt = 1, bool with_io = true, bool shared_signs = false)
+        : test_trellis_mm(mode == 0 ? 1152 : 2304, mode == 0 ? 2304 : 1152, mode == 0 ? 2 : 1, n_exp, n_used, nt, mode == 0,
+              mode == 0 ? 768 : 384, mode == 0 ? 384 : 768, cfg, 0, false, with_io, shared_signs),
           mode(mode), conv(conv) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -13615,8 +13616,8 @@ struct test_trellis_moe_epi : public test_trellis_mm {
         if (mode == 0) {
             const float beta = 4.0f;
             const float lb   = 25.0f;
-            ggml_tensor * g   = ggml_view_3d(ctx, cur, m, n_used, 1, cur->nb[1], cur->nb[2], 0);
-            ggml_tensor * u   = ggml_view_3d(ctx, cur, m, n_used, 1, cur->nb[1], cur->nb[2], m*cur->nb[0]);
+            ggml_tensor * g   = ggml_view_3d(ctx, cur, m, n_used, n_tokens, cur->nb[1], cur->nb[2], 0);
+            ggml_tensor * u   = ggml_view_3d(ctx, cur, m, n_used, n_tokens, cur->nb[1], cur->nb[2], m*cur->nb[0]);
             ggml_tensor * act = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, g, 1.0f/beta)), beta);
             act = ggml_mul(ctx, act, ggml_sigmoid(ctx, g));
             u   = ggml_scale_bias(ctx, ggml_tanh(ctx, ggml_scale_bias(ctx, u, 1.0f/lb, 0.25f)), lb, -0.5f);
@@ -13626,12 +13627,12 @@ struct test_trellis_moe_epi : public test_trellis_mm {
             return cur;
         }
 
-        ggml_tensor * ew = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, 1);
+        ggml_tensor * ew = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_tokens);
         ggml_set_name(ew, "ew");
         ggml_tensor * experts = ggml_mul(ctx, cur, ew);
         std::vector<ggml_tensor *> views(n_used);
         for (int64_t i = 0; i < n_used; ++i) {
-            views[i] = ggml_view_2d(ctx, experts, m, 1, experts->nb[2], i*experts->nb[1]);
+            views[i] = ggml_view_2d(ctx, experts, m, n_tokens, experts->nb[2], i*experts->nb[1]);
             ggml_build_forward_expand(gf, views[i]);
         }
         ggml_tensor * sum = views[0];
@@ -14914,6 +14915,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_trellis_moe_epi(1, 9, 4, -1, 1));
     test_cases.emplace_back(new test_trellis_moe_epi(1, 5, 2, -1, 1));
+    // Batched n_tokens=16 EPI_SITU and shared-sv pre-FWHT EPI_COMB (including mixed HASH+VHASH+NVFP4) + T=1 shared-sv conv
+    test_cases.emplace_back(new test_trellis_moe_epi(0, 18, 8, -1, 0, 16, false, true));
+    test_cases.emplace_back(new test_trellis_moe_epi(1, 18, 8, -1, 0, 16, false, true));
+    test_cases.emplace_back(new test_trellis_moe_epi(1, 18, 8, -1, 0, 16, false, false));
+    test_cases.emplace_back(new test_trellis_moe_epi(1, 18, 8, -1, 1,  1, false, true));
     test_cases.emplace_back(new test_trellis_mm(96, 192, 2, 9, 4, 3, true, 192, 96, -1, 0, false, true));
     test_cases.emplace_back(new test_trellis_mm(80, 96, 1, 0, 1, 70, true, 96, 16, -1, 0, false, true));
     // rotation block shapes: radix 12 with two values per thread, radix 20, plain powers of two with many values per thread

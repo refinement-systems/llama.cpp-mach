@@ -1736,6 +1736,8 @@ typedef struct {
     float    rscale;
     float    rbias;
     int32_t  ew_s1;
+    int32_t  ew_s2;
+    int32_t  sv_idx;
     float    ss[4];
     float    sb[4];
 } ggml_metal_kargs_trellis_epi;
