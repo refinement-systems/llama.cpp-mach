@@ -8202,6 +8202,8 @@ static ggml_metal_trellis_launch ggml_metal_trellis_mm_launch(ggml_metal_op_t ct
                           dinfo.colg_flags;
     int rs = 1;
     int ks = 1;
+    int tr_target_sg = 0; // launch trace only
+    int tr_max_sg    = 0;
     if (mma) {
         rs = 4;
         ks = 1;
@@ -8217,6 +8219,8 @@ static ggml_metal_trellis_launch ggml_metal_trellis_mm_launch(ggml_metal_op_t ct
         // intra-threadgroup split up to 8; row splitting stays capped at 2 so the grid still fills the GPU
         const int target_sg = strips >= 6*n_cores ? 2 : (strips >= 3*n_cores ? 4 : 8);
         const int max_sg    = std::min(target_sg, std::max(1, max_th/32));
+        tr_target_sg = target_sg;
+        tr_max_sg    = max_sg;
         const int max_rs    = std::min(2, max_sg);
         while (2*ks <= max_sg && 2*ks <= Nb/8 && strips*ks < mv_target) {
             ks *= 2;
@@ -8243,6 +8247,8 @@ static ggml_metal_trellis_launch ggml_metal_trellis_mm_launch(ggml_metal_op_t ct
         const int64_t mm_target = 512*n_cores;
         const int target_sg = strips >= 6*n_cores ? 2 : (strips >= 3*n_cores ? 4 : 8);
         const int max_sg    = std::min(target_sg, std::max(1, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)/32));
+        tr_target_sg = target_sg;
+        tr_max_sg    = max_sg;
         const int max_rs    = std::min(2, max_sg);
         while (2*ks <= max_sg && 2*ks <= Nb/4 && strips*ks < mm_target) {
             ks *= 2;
@@ -8288,6 +8294,15 @@ static ggml_metal_trellis_launch ggml_metal_trellis_mm_launch(ggml_metal_op_t ct
         /*.o_z     =*/ scr.o_z,
         /*.o_map   =*/ scr.o_map,
     };
+
+    {
+        static const bool trace = getenv("GGML_METAL_LAUNCH_TRACE") && getenv("GGML_METAL_LAUNCH_TRACE")[0] && getenv("GGML_METAL_LAUNCH_TRACE")[0] != '0';
+        if (trace) {
+            fprintf(stderr, "LT trellis_launch %s m=%d n=%d n_part=%d n_used=%d ns=%d pm=%d n_cores=%d max_sg=%d target_sg=%d rs=%d ks=%d n_units=%d\n",
+                    mma ? "mma" : (mv ? "mv" : "mm"), (int) m, (int) n, (int) n_part, (int) n_used, (int) ns, pm, (int) n_cores,
+                    tr_max_sg, tr_target_sg, rs, ks, (int) n_units);
+        }
+    }
 
     return { args, scr, mapped, mv, mma, n_units, rs, ks, pm, mv_bits, mv_flags };
 }

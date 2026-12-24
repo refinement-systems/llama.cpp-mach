@@ -81,13 +81,27 @@ void ggml_metal_cv_set_bool(ggml_metal_cv_t cv, bool value, int32_t idx) {
 
 struct ggml_metal_pipeline {
     id<MTLComputePipelineState> obj;
+    char name[96]; // launch trace only
 };
+
+// launch trace (experiment only, never part of a PR): GGML_METAL_LAUNCH_TRACE=1 prints one line per dispatch of a
+// kernel_trellis_mv / kernel_trellis_mm / kernel_depth_mix pipeline to stderr; off by default
+static const char * g_launch_trace_cur = "";
+static int ggml_metal_launch_trace_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char * e = getenv("GGML_METAL_LAUNCH_TRACE");
+        on = e && e[0] && e[0] != '0';
+    }
+    return on;
+}
 
 ggml_metal_pipeline_t ggml_metal_pipeline_init(void) {
     ggml_metal_pipeline_t res = calloc(1, sizeof(struct ggml_metal_pipeline));
 
     *res = (struct ggml_metal_pipeline) {
         /*.obj  =*/ nil,
+        /*.name =*/ "",
     };
 
     return res;
@@ -823,6 +837,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
         }
 
         res.pipeline = ggml_metal_pipeline_init();
+    snprintf(res.pipeline->name, sizeof(res.pipeline->name), "%s", name);
         res.pipeline->obj = obj;
 
         ggml_metal_pipelines_add(lib->pipelines, name, res.pipeline);
@@ -1018,6 +1033,7 @@ void ggml_metal_encoder_set_pipeline(ggml_metal_encoder_t encoder, struct ggml_m
     }
 
     [encoder->obj setComputePipelineState:pipeline.pipeline->obj];
+    g_launch_trace_cur = pipeline.pipeline->name;
 
     ggml_metal_rec_t rec = encoder->rec;
     if (rec && rec->cur_pipeline != (__bridge void *) pipeline.pipeline->obj) {
@@ -1078,6 +1094,10 @@ void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder
 }
 
 void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int tg0, int tg1, int tg2, int tptg0, int tptg1, int tptg2) {
+    if (ggml_metal_launch_trace_on() && (strncmp(g_launch_trace_cur, "kernel_trellis_mv", 17) == 0 ||
+            strncmp(g_launch_trace_cur, "kernel_trellis_mm", 17) == 0 || strncmp(g_launch_trace_cur, "kernel_depth_mix", 16) == 0)) {
+        fprintf(stderr, "LT dispatch %s tg=%d,%d,%d nth=%d,%d,%d\n", g_launch_trace_cur, tg0, tg1, tg2, tptg0, tptg1, tptg2);
+    }
     [encoder->obj dispatchThreadgroups:MTLSizeMake(tg0, tg1, tg2) threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
 
     if (encoder->rec) {
