@@ -1246,15 +1246,19 @@ bool ggml_metal_trellis_epi_match(const ggml_cgraph * gf, int i, ggml_metal_fusi
 
 // ---- loop controller -------------------------------------------------------
 
-// the element stride in floats of a one-token vector of n values: [n] or a column [1, n]
-static int64_t ggml_metal_loop_ctrl_stride(const ggml_tensor * t, int64_t n) {
-    if (t->type != GGML_TYPE_F32 || ggml_nelements(t) != n) {
+// the element stride in floats of a T-token vector of n values: [n, T] or a column [1, n, T]; sets tok_stride in floats
+static int64_t ggml_metal_loop_ctrl_stride(const ggml_tensor * t, int64_t n, int64_t T, int64_t * tok_stride) {
+    if (t->type != GGML_TYPE_F32 || ggml_nelements(t) != n*T) {
         return 0;
     }
-    if (t->ne[0] == n && t->nb[0] == sizeof(float)) {
+    if (t->ne[0] == n && t->ne[1] == T && t->ne[2] == 1 && t->ne[3] == 1 &&
+        t->nb[0] == sizeof(float) && (T == 1 || t->nb[1] % sizeof(float) == 0)) {
+        *tok_stride = T > 1 ? (int64_t) (t->nb[1]/sizeof(float)) : 0;
         return 1;
     }
-    if (t->ne[0] == 1 && t->ne[1] == n && t->nb[1] % sizeof(float) == 0) {
+    if (t->ne[0] == 1 && t->ne[1] == n && t->ne[2] == T && t->ne[3] == 1 &&
+        t->nb[1] % sizeof(float) == 0 && (T == 1 || t->nb[2] % sizeof(float) == 0)) {
+        *tok_stride = T > 1 ? (int64_t) (t->nb[2]/sizeof(float)) : 0;
         return (int64_t) (t->nb[1]/sizeof(float));
     }
     return 0;
@@ -1292,26 +1296,42 @@ bool ggml_metal_loop_ctrl_match(const ggml_cgraph * gf, int i, ggml_metal_fusion
     if (ggml_get_op_params_i32(cc, 0) != 1 || cc->src[0]->op != GGML_OP_RESHAPE || cc->src[1]->op != GGML_OP_RESHAPE) {
         return false;
     }
-    const ggml_tensor * cur  = cc->src[0]->src[0];
-    const ggml_tensor * msg  = cc->src[1]->src[0];
-    const ggml_tensor * down = nd[3];
-    const ggml_tensor * wd   = down->src[0];
-    const ggml_tensor * wf   = nd[4]->src[0];
-    const ggml_tensor * wg   = nd[8]->src[0];
-    const ggml_tensor * dst  = nd[11];
-    if (nd[1]->src[0] != cc || nd[2]->src[0] != nd[1] || down->src[1] != nd[2] || nd[4]->src[1] != down ||
-        ggml_get_unary_op(nd[5]) != GGML_UNARY_OP_TANH || nd[5]->src[0] != nd[4] || nd[6]->src[0] != nd[5] || nd[6]->src[1] != cur ||
-        nd[7]->src[0] != cur || nd[7]->src[1] != nd[6] || nd[8]->src[1] != down || ggml_get_unary_op(nd[9]) != GGML_UNARY_OP_TANH ||
-        nd[9]->src[0] != nd[8] || nd[10]->src[0] != nd[9] || nd[10]->src[1] != msg || dst->src[0] != nd[7] || dst->src[1] != nd[10]) {
+    const ggml_tensor * cur     = cc->src[0]->src[0];
+    const ggml_tensor * msg     = cc->src[1]->src[0];
+    const ggml_tensor * gate_in = nd[2];
+    const ggml_tensor * down    = nd[3];
+    const ggml_tensor * f_raw   = nd[4];
+    const ggml_tensor * g_raw   = nd[8];
+    const ggml_tensor * wd      = down->src[0];
+    const ggml_tensor * wf      = f_raw->src[0];
+    const ggml_tensor * wg      = g_raw->src[0];
+    const ggml_tensor * dst     = nd[11];
+    if (nd[1]->src[0] != cc || gate_in->src[0] != nd[1] || down->src[1] != gate_in || f_raw->src[1] != down ||
+        ggml_get_unary_op(nd[5]) != GGML_UNARY_OP_TANH || nd[5]->src[0] != f_raw || nd[6]->src[0] != nd[5] || nd[6]->src[1] != cur ||
+        nd[7]->src[0] != cur || nd[7]->src[1] != nd[6] || g_raw->src[1] != down || ggml_get_unary_op(nd[9]) != GGML_UNARY_OP_TANH ||
+        nd[9]->src[0] != g_raw || nd[10]->src[0] != nd[9] || nd[10]->src[1] != msg || dst->src[0] != nd[7] || dst->src[1] != nd[10]) {
         return false;
     }
 
-    const int64_t n = cur->ne[0];
-    const int64_t r = wd->ne[1];
-    if (cur->ne[1] != 1 || !ggml_is_contiguous(cur) || !ggml_are_same_shape(cur, msg) || !ggml_is_contiguous(msg) ||
-        !ggml_are_same_shape(cur, dst) || !ggml_is_contiguous(dst) || !ggml_is_contiguous(down) || down->ne[0] != r ||
-        ggml_nelements(down) != r || 2*n*(int64_t) sizeof(float) > 32768 || r > 1024) {
+    const int64_t n     = cur->ne[0];
+    const int64_t n_tok = cur->ne[1];
+    const int64_t r     = wd->ne[1];
+    if (n_tok < 1 || cur->ne[2] != 1 || cur->ne[3] != 1 || !ggml_is_contiguous(cur) || !ggml_are_same_shape(cur, msg) ||
+        !ggml_is_contiguous(msg) || !ggml_are_same_shape(cur, dst) || !ggml_is_contiguous(dst) || !ggml_is_contiguous(down) ||
+        down->ne[0] != r || down->ne[1] != n_tok || ggml_nelements(down) != r*n_tok ||
+        !ggml_is_contiguous(cc) || cc->ne[0] != n || cc->ne[1] != 2 || cc->ne[2] != n_tok || cc->ne[3] != 1 ||
+        !ggml_is_contiguous(gate_in) || gate_in->ne[0] != 2*n || gate_in->ne[1] != n_tok || ggml_nelements(gate_in) != 2*n*n_tok) {
         return false;
+    }
+    if (n_tok == 1) {
+        if (2*n*(int64_t) sizeof(float) > 32768 || r > 1024) {
+            return false;
+        }
+    } else {
+        if (!ggml_is_contiguous(f_raw) || f_raw->ne[0] != n || f_raw->ne[1] != n_tok || ggml_nelements(f_raw) != n*n_tok ||
+            !ggml_is_contiguous(g_raw) || g_raw->ne[0] != n || g_raw->ne[1] != n_tok || ggml_nelements(g_raw) != n*n_tok) {
+            return false;
+        }
     }
     for (const ggml_tensor * w : { wd, wf, wg }) {
         if (w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1) {
@@ -1326,9 +1346,10 @@ bool ggml_metal_loop_ctrl_match(const ggml_cgraph * gf, int i, ggml_metal_fusion
     const ggml_tensor * cur_src = cur;
     const ggml_tensor * msg_src = msg;
     ggml_tensor * const * pre = gf->nodes + i;
+    int64_t tmp_t = 0;
     auto is_copy = [&](int k, const ggml_tensor * x, const ggml_tensor * x3) {
         return pre[k]->op == GGML_OP_CONT && pre[k + 1] == x && x->src[0] == pre[k] && pre[k + 2] == x3 &&
-            ggml_metal_loop_ctrl_stride(pre[k]->src[0], n) > 0;
+            ggml_metal_loop_ctrl_stride(pre[k]->src[0], n, n_tok, &tmp_t) > 0;
     };
     if (n_pre > 0) {
         if (!is_copy(n_pre - 3, msg, cc->src[1]) || cur == msg) {
@@ -1363,17 +1384,25 @@ bool ggml_metal_loop_ctrl_match(const ggml_cgraph * gf, int i, ggml_metal_fusion
         }
     }
 
-    lc->n_raw = i1 - i;
-    lc->cur   = cur_src;
-    lc->msg   = msg_src;
-    lc->wd    = wd;
-    lc->wf    = wf;
-    lc->wg    = wg;
-    lc->down  = down;
-    lc->dst   = dst;
-    lc->cs    = ggml_metal_loop_ctrl_stride(cur_src, n);
-    lc->ms    = ggml_metal_loop_ctrl_stride(msg_src, n);
-    lc->eps   = ggml_get_op_params_f32(nd[1], 0);
+    int64_t ct = 0;
+    int64_t mt = 0;
+    lc->n_raw   = i1 - i;
+    lc->cur     = cur_src;
+    lc->msg     = msg_src;
+    lc->wd      = wd;
+    lc->wf      = wf;
+    lc->wg      = wg;
+    lc->gate_in = gate_in;
+    lc->down    = down;
+    lc->f_raw   = f_raw;
+    lc->g_raw   = g_raw;
+    lc->dst     = dst;
+    lc->cs      = ggml_metal_loop_ctrl_stride(cur_src, n, n_tok, &ct);
+    lc->ct      = ct;
+    lc->ms      = ggml_metal_loop_ctrl_stride(msg_src, n, n_tok, &mt);
+    lc->mt      = mt;
+    lc->n_tok      = n_tok;
+    lc->eps        = ggml_get_op_params_f32(nd[1], 0);
     if (lc->cs == 0 || lc->ms == 0) {
         return false;
     }
@@ -1382,11 +1411,25 @@ bool ggml_metal_loop_ctrl_match(const ggml_cgraph * gf, int i, ggml_metal_fusion
         return true;
     }
 
-    // the second kernel reads down and element i of cur and msg before it writes element i of dst, which may be cur itself
-    const bool exact = dst->data == cur_src->data && lc->cs == 1;
-    return !ggml_metal_fusion_overlap(down, cur_src) && !ggml_metal_fusion_overlap(down, msg_src) &&
-        !ggml_metal_fusion_overlap(dst, down) && !ggml_metal_fusion_overlap(dst, msg_src) &&
-        (exact || !ggml_metal_fusion_overlap(dst, cur_src));
+    // the final kernel reads element (i,t) of cur and msg before it writes element (i,t) of dst, which may be cur itself
+    const bool exact = dst->data == cur_src->data && lc->cs == 1 && (n_tok == 1 || lc->ct == n);
+    if (n_tok == 1) {
+        return !ggml_metal_fusion_overlap(down, cur_src) && !ggml_metal_fusion_overlap(down, msg_src) &&
+            !ggml_metal_fusion_overlap(dst, down) && !ggml_metal_fusion_overlap(dst, msg_src) &&
+            (exact || !ggml_metal_fusion_overlap(dst, cur_src));
+    }
+    // the post kernel reads f_raw and g_raw together: they cannot share memory
+    if (ggml_metal_fusion_overlap(f_raw, g_raw)) {
+        return false;
+    }
+    return !ggml_metal_fusion_overlap(gate_in, cur_src) && !ggml_metal_fusion_overlap(gate_in, msg_src) &&
+        !ggml_metal_fusion_overlap(down, gate_in) && !ggml_metal_fusion_overlap(down, cur_src) &&
+        !ggml_metal_fusion_overlap(down, msg_src) && !ggml_metal_fusion_overlap(f_raw, down) &&
+        !ggml_metal_fusion_overlap(g_raw, down) && !ggml_metal_fusion_overlap(f_raw, cur_src) &&
+        !ggml_metal_fusion_overlap(f_raw, msg_src) && !ggml_metal_fusion_overlap(g_raw, cur_src) &&
+        !ggml_metal_fusion_overlap(g_raw, msg_src) && !ggml_metal_fusion_overlap(dst, down) &&
+        !ggml_metal_fusion_overlap(dst, f_raw) && !ggml_metal_fusion_overlap(dst, g_raw) &&
+        !ggml_metal_fusion_overlap(dst, msg_src) && (exact || !ggml_metal_fusion_overlap(dst, cur_src));
 }
 
 int ggml_metal_loop_ctrl_group_match(const ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode, ggml_metal_loop_ctrl * lcs, int * n_raw) {
@@ -1401,20 +1444,33 @@ int ggml_metal_loop_ctrl_group_match(const ggml_cgraph * gf, int i, ggml_metal_f
             break;
         }
         const ggml_metal_loop_ctrl & b = lcs[n];
-        bool ok = true;
+        bool ok = (n == 0) || (b.n_tok == lcs[0].n_tok);
         for (int k = 0; k < n && ok; ++k) {
             const ggml_metal_loop_ctrl & a = lcs[k];
             const ggml_tensor * dst_a = ggml_metal_fusion_base(a.dst);
             ok = ggml_metal_fusion_base(b.cur) != dst_a && ggml_metal_fusion_base(b.msg) != dst_a;
             if (ok && mode == GGML_METAL_FUSION_FULL) {
-                for (const ggml_tensor * x : { a.down, a.dst }) {
-                    for (const ggml_tensor * y : { b.cur, b.msg, b.down, b.dst }) {
-                        ok = ok && !ggml_metal_fusion_overlap(x, y);
+                if (a.n_tok == 1) {
+                    for (const ggml_tensor * x : { a.down, a.dst }) {
+                        for (const ggml_tensor * y : { b.cur, b.msg, b.down, b.dst }) {
+                            ok = ok && !ggml_metal_fusion_overlap(x, y);
+                        }
                     }
-                }
-                for (const ggml_tensor * x : { b.down, b.dst }) {
-                    for (const ggml_tensor * y : { a.cur, a.msg }) {
-                        ok = ok && !ggml_metal_fusion_overlap(x, y);
+                    for (const ggml_tensor * x : { b.down, b.dst }) {
+                        for (const ggml_tensor * y : { a.cur, a.msg }) {
+                            ok = ok && !ggml_metal_fusion_overlap(x, y);
+                        }
+                    }
+                } else {
+                    for (const ggml_tensor * x : { a.gate_in, a.down, a.f_raw, a.g_raw, a.dst }) {
+                        for (const ggml_tensor * y : { b.cur, b.msg, b.gate_in, b.down, b.f_raw, b.g_raw, b.dst }) {
+                            ok = ok && !ggml_metal_fusion_overlap(x, y);
+                        }
+                    }
+                    for (const ggml_tensor * x : { b.gate_in, b.down, b.f_raw, b.g_raw, b.dst }) {
+                        for (const ggml_tensor * y : { a.cur, a.msg }) {
+                            ok = ok && !ggml_metal_fusion_overlap(x, y);
+                        }
                     }
                 }
             }
@@ -1431,7 +1487,13 @@ int ggml_metal_loop_ctrl_group_match(const ggml_cgraph * gf, int i, ggml_metal_f
 
 // ---- depth mix -------------------------------------------------------------
 
-bool ggml_metal_depth_mix_match(const ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode, ggml_metal_depth_mix * dm) {
+bool ggml_metal_depth_mix_multi_tg(const struct ggml_metal_device_props * props, int64_t n) {
+    return n > GGML_METAL_DEPTH_MIX_NTH && props &&
+        ggml_metal_device_est_gpu_cores(props->device_id) >= GGML_METAL_DEPTH_MIX_MIN_CORES;
+}
+
+bool ggml_metal_depth_mix_match(const ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode,
+        const struct ggml_metal_device_props * props, ggml_metal_depth_mix * dm) {
     const int n_nodes = gf->n_nodes;
     const ggml_tensor * node = gf->nodes[i];
     const bool norm = node->op == GGML_OP_RMS_NORM;
@@ -1442,14 +1504,18 @@ bool ggml_metal_depth_mix_match(const ggml_cgraph * gf, int i, ggml_metal_fusion
 
     ggml_tensor * const * nd = gf->nodes + j;
     const ggml_tensor * cc  = nd[0];
-    const ggml_tensor * mm1 = nd[1];
-    const ggml_tensor * sm  = nd[2];
-    const ggml_tensor * tr  = nd[3];
-    const ggml_tensor * ct  = nd[4];
-    const ggml_tensor * mm2 = nd[5];
+    const bool has_rep = (j + 6 < n_nodes) && (nd[1]->op == GGML_OP_REPEAT);
+    const ggml_tensor * rep = has_rep ? nd[1] : nullptr;
+    const int off = has_rep ? 1 : 0;
+    const ggml_tensor * mm1 = nd[1 + off];
+    const ggml_tensor * sm  = nd[2 + off];
+    const ggml_tensor * tr  = nd[3 + off];
+    const ggml_tensor * ct  = nd[4 + off];
+    const ggml_tensor * mm2 = nd[5 + off];
     if (cc->op != GGML_OP_CONCAT || mm1->op != GGML_OP_MUL_MAT || sm->op != GGML_OP_SOFT_MAX || tr->op != GGML_OP_TRANSPOSE ||
         ct->op != GGML_OP_CONT || mm2->op != GGML_OP_MUL_MAT || ggml_get_op_params_i32(cc, 0) != 1 ||
         (norm && cc->src[1] != node) || (!norm && cc->src[1]->op != GGML_OP_RMS_NORM) || mm1->src[0] != cc ||
+        (has_rep && mm1->src[1] != rep) ||
         sm->src[0] != mm1 || sm->src[1] || sm->src[2] || ggml_get_op_params_f32(sm, 1) != 0.0f || tr->src[0] != cc ||
         ct->src[0] != tr || mm2->src[0] != sm || mm2->src[1] != ct) {
         return false;
@@ -1457,23 +1523,27 @@ bool ggml_metal_depth_mix_match(const ggml_cgraph * gf, int i, ggml_metal_fusion
 
     const ggml_tensor * stack = cc->src[0];
     const ggml_tensor * cur   = norm ? node->src[0] : cc->src[1];
-    const ggml_tensor * query = mm1->src[1];
+    const ggml_tensor * query = has_rep ? rep->src[0] : mm1->src[1];
     const int64_t n = cur->ne[0];
     const int64_t B = stack->ne[1] + 1;
+    const int64_t T = stack->ne[2];
     const int64_t Q = query->ne[1];
     for (const ggml_tensor * t : { stack, cur, query, cc, mm1, sm, ct, mm2 }) {
         if (t->type != GGML_TYPE_F32) {
             return false;
         }
     }
-    if (!ggml_is_contiguous(cur) || ggml_nelements(cur) != n || !ggml_is_contiguous(stack) || stack->ne[0] != n ||
-        stack->ne[2] != 1 || stack->ne[3] != 1 || B > GGML_METAL_DEPTH_MIX_MAX_B || !ggml_is_contiguous(query) ||
+    if (has_rep && (rep->type != GGML_TYPE_F32 || rep->ne[0] != n || rep->ne[1] != Q || rep->ne[2] != T || rep->ne[3] != 1)) {
+        return false;
+    }
+    if (!ggml_is_contiguous(cur) || ggml_nelements(cur) != n*T || !ggml_is_contiguous(stack) || stack->ne[0] != n ||
+        T < 1 || stack->ne[3] != 1 || B > GGML_METAL_DEPTH_MIX_MAX_B || !ggml_is_contiguous(query) ||
         query->ne[0] != n || query->ne[2] != 1 || query->ne[3] != 1 || Q > GGML_METAL_DEPTH_MIX_MAX_Q || mm2->ne[0] != Q ||
-        mm2->ne[1] != n || ggml_nelements(mm2) != Q*n || !ggml_is_contiguous(mm2)) {
+        mm2->ne[1] != n || mm2->ne[2] != T || mm2->ne[3] != 1 || ggml_nelements(mm2) != Q*n*T || !ggml_is_contiguous(mm2)) {
         return false;
     }
 
-    int k = j + 6;
+    int k = j + 6 + off;
     const ggml_tensor * dst = mm2;
     const ggml_tensor * w   = nullptr;
     float eps_tail = 0.0f;
@@ -1483,7 +1553,7 @@ bool ggml_metal_depth_mix_match(const ggml_cgraph * gf, int i, ggml_metal_fusion
         int t = k;
         const ggml_tensor * x = mm2;
         if (t + 1 < n_nodes && gf->nodes[t]->op == GGML_OP_VIEW && gf->nodes[t]->src[0] == mm2 && gf->nodes[t]->view_offs == 0 &&
-            ggml_nelements(gf->nodes[t]) == n && ggml_is_contiguous(gf->nodes[t]) && gf->nodes[t + 1]->op == GGML_OP_CONT && gf->nodes[t + 1]->src[0] == gf->nodes[t]) {
+            ggml_nelements(gf->nodes[t]) == n*T && ggml_is_contiguous(gf->nodes[t]) && gf->nodes[t + 1]->op == GGML_OP_CONT && gf->nodes[t + 1]->src[0] == gf->nodes[t]) {
             x = gf->nodes[t + 1];
             t += 2;
         }
@@ -1494,7 +1564,7 @@ bool ggml_metal_depth_mix_match(const ggml_cgraph * gf, int i, ggml_metal_fusion
             const ggml_tensor * mul = gf->nodes[t + 2];
             const ggml_tensor * mw  = mul->src[0] == rn ? mul->src[1] : mul->src[0];
             if ((mul->src[0] == rn || mul->src[1] == rn) && mw != rn && mw->type == GGML_TYPE_F32 && ggml_is_contiguous(mw) &&
-                ggml_nelements(mw) == n && ggml_nelements(mul) == n && ggml_is_contiguous(mul)) {
+                rn->ne[0] == n && mw->ne[0] == n && ggml_nelements(mw) == n && ggml_nelements(mul) == n*T && ggml_is_contiguous(mul)) {
                 w        = mw;
                 dst      = mul;
                 eps_tail = ggml_get_op_params_f32(rn, 0);
@@ -1530,27 +1600,42 @@ bool ggml_metal_depth_mix_match(const ggml_cgraph * gf, int i, ggml_metal_fusion
     dm->eps      = norm ? ggml_get_op_params_f32(node, 0) : 0.0f;
     dm->scale    = ggml_get_op_params_f32(sm, 0);
     dm->eps_tail = eps_tail;
-    dm->scr      = cc;
-    dm->n_tg     = (int) ((n + GGML_METAL_DEPTH_MIX_NTH - 1)/GGML_METAL_DEPTH_MIX_NTH);
+    dm->scr      = nullptr;
+    dm->multi    = 0;
+    dm->n_tg     = (int) T;
 
-    // the scratch of the kernels in the memory of the CONCAT that they skip
-    if ((size_t) dm->n_tg*(GGML_METAL_DEPTH_MIX_MAX_B*GGML_METAL_DEPTH_MIX_MAX_Q + 2)*sizeof(float) > ggml_nbytes(cc)) {
-        return false;
+    if (T == 1 && ggml_metal_depth_mix_multi_tg(props, n)) {
+        // the scratch of the channel-chunked kernels in the memory of the CONCAT that they skip
+        const int n_tg = (int) ((n + GGML_METAL_DEPTH_MIX_NTH - 1)/GGML_METAL_DEPTH_MIX_NTH);
+        if ((size_t) n_tg*(B*Q + 2)*sizeof(float) > ggml_nbytes(cc)) {
+            return false;
+        }
+        dm->scr   = cc;
+        dm->multi = 1;
+        dm->n_tg  = n_tg;
     }
 
     if (mode == GGML_METAL_FUSION_STRUCTURAL) {
         return true;
     }
 
-    // a step reads the inputs while the steps write dst and the scratch
-    for (const ggml_tensor * o : { dst, cc }) {
+    for (const ggml_tensor * in : { stack, cur, query, w }) {
+        if (in && ggml_metal_fusion_overlap(dst, in)) {
+            return false;
+        }
+    }
+    if (dm->multi) {
+        // the channel-chunked kernels read the inputs while they write the CONCAT scratch and dst
         for (const ggml_tensor * in : { stack, cur, query, w }) {
-            if (in && ggml_metal_fusion_overlap(o, in)) {
+            if (in && ggml_metal_fusion_overlap(cc, in)) {
                 return false;
             }
         }
+        if (ggml_metal_fusion_overlap(dst, cc)) {
+            return false;
+        }
     }
-    return !ggml_metal_fusion_overlap(dst, cc);
+    return true;
 }
 
 static int ggml_metal_fusion_use_count(const ggml_cgraph * gf, const ggml_tensor * t) {
@@ -2262,7 +2347,8 @@ int ggml_metal_trellis_pre_match(const ggml_cgraph * gf, int i, int i_end, ggml_
 }
 
 // the fusions matched by their own matchers: the raw nodes from i that one spans, 0 if none starts at i
-static int ggml_metal_fusion_custom(const ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode, ggml_metal_fusion_id * id) {
+static int ggml_metal_fusion_custom(const ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode,
+        const struct ggml_metal_device_props * props, ggml_metal_fusion_id * id) {
     switch (gf->nodes[i]->op) {
         case GGML_OP_TRELLIS_MM:
             {
@@ -2308,7 +2394,7 @@ static int ggml_metal_fusion_custom(const ggml_cgraph * gf, int i, ggml_metal_fu
                     return n_raw;
                 }
                 ggml_metal_depth_mix dm;
-                if (ggml_metal_depth_mix_match(gf, i, mode, &dm)) {
+                if (ggml_metal_depth_mix_match(gf, i, mode, props, &dm)) {
                     *id = GGML_METAL_FUSION_DEPTH_MIX;
                     return dm.n_raw;
                 }
@@ -2510,7 +2596,7 @@ void ggml_metal_fusion_add_alloc_deps(
 
     for (int i = 0; i < gf->n_nodes; ++i) {
         ggml_metal_fusion_id id;
-        if (const int n_raw = ggml_metal_fusion_custom(gf, i, GGML_METAL_FUSION_STRUCTURAL, &id)) {
+        if (const int n_raw = ggml_metal_fusion_custom(gf, i, GGML_METAL_FUSION_STRUCTURAL, nullptr, &id)) {
             ggml_tensor * last = gf->nodes[i + n_raw - 1];
             const ggml_tensor * ga;
             const ggml_tensor * gb;
@@ -2786,6 +2872,7 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
         int n_idxs,
         int idx,
         ggml_metal_fusion_mode mode,
+        const struct ggml_metal_device_props * props,
         int * n_out) {
     const ggml_metal_fusion * res = nullptr;
     int best = 1;
@@ -2794,7 +2881,7 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
     {
         const int i0 = node_idxs[idx];
         ggml_metal_fusion_id id;
-        if (const int n_raw = ggml_metal_fusion_custom(gf, i0, mode, &id)) {
+        if (const int n_raw = ggml_metal_fusion_custom(gf, i0, mode, props, &id)) {
             int n = 1;
             while (idx + n < n_idxs && node_idxs[idx + n] < i0 + n_raw) {
                 n++;
@@ -2910,7 +2997,7 @@ int ggml_metal_fusion_max(const ggml_cgraph * gf, int idx) {
     }
 
     ggml_metal_fusion_id id;
-    if (const int n_raw = ggml_metal_fusion_custom(gf, idx, GGML_METAL_FUSION_STRUCTURAL, &id)) {
+    if (const int n_raw = ggml_metal_fusion_custom(gf, idx, GGML_METAL_FUSION_STRUCTURAL, nullptr, &id)) {
         return n_raw;
     }
 
@@ -2932,7 +3019,7 @@ int ggml_metal_fusion_max(const ggml_cgraph * gf, int idx) {
 
     while (i_f < n_idxs && total < GGML_METAL_FUSION_MAX) {
         int len = 1;
-        const ggml_metal_fusion * fusion = ggml_metal_fusion_next(gf, idxs, n_idxs, i_f, GGML_METAL_FUSION_STRUCTURAL, &len);
+        const ggml_metal_fusion * fusion = ggml_metal_fusion_next(gf, idxs, n_idxs, i_f, GGML_METAL_FUSION_STRUCTURAL, nullptr, &len);
         if (!fusion || total + len > GGML_METAL_FUSION_MAX) {
             break;
         }

@@ -5522,7 +5522,21 @@ struct test_depth_mix : public test_case {
         ggml_tensor * queries = T == 1 ? query : ggml_repeat(ctx, query, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, Q, T));
         ggml_tensor * scores  = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, states, queries), nullptr, 1.0f/sqrtf((float) n), 0.0f);
         ggml_tensor * out     = ggml_mul_mat(ctx, scores, ggml_cont(ctx, ggml_transpose(ctx, states)));
-        if (norm_tail != 0) {
+        if (norm_tail == 3) {
+            // negative false-match guard when T == n: per-token scale [1, T] has nelements == n but mw->ne[0] == 1 != n
+            GGML_ASSERT(Q == 1 && T > 1);
+            ggml_tensor * w_tok = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, T);
+            ggml_set_name(w_tok, "norm_w_tok");
+            ggml_tensor * x = ggml_reshape_2d(ctx, out, n, T);
+            out = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w_tok);
+        } else if (norm_tail == 4) {
+            // negative false-match guard when T > 1: reshape across n/2 != n before RMS_NORM
+            GGML_ASSERT(Q == 1 && n % 2 == 0);
+            ggml_tensor * w_half = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n/2);
+            ggml_set_name(w_half, "norm_w_half");
+            ggml_tensor * x = ggml_reshape_2d(ctx, out, n/2, 2*T);
+            out = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w_half);
+        } else if (norm_tail != 0) {
             // as inkling2.cpp builds the norm of a one-query mix: [view -> cont ->] reshape -> rms_norm -> mul by the weight
             GGML_ASSERT(Q == 1);
             ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
@@ -14750,6 +14764,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // rows of cur that are 16 byte apart but start 4 bytes off a 16 byte boundary: the scalar fallback on the base address
     test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 3, false, 4, 1));
     test_cases.emplace_back(new test_depth_mix(2304, 4, 3, 3, false, 4, 1));
+    // out-of-register do_tail staging branch (n > 4*768 = 3072) at MAX_B = 16, plus negative false-match tail guards
+    test_cases.emplace_back(new test_depth_mix(3328, 15, 1, 1, false, 0, 0, 1));
+    test_cases.emplace_back(new test_depth_mix(3328, 15, 1, 3, false, 0, 0, 1));
+    test_cases.emplace_back(new test_depth_mix( 256,  3, 1, 256, false, 0, 0, 3));
+    test_cases.emplace_back(new test_depth_mix( 256,  3, 1,   3, false, 0, 0, 4));
     for (int64_t T : { 1, 4, 8 }) {
         test_cases.emplace_back(new test_loop_ctrl(2304, 64, T));
     }
@@ -14766,6 +14785,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_loop_ctrl_group(2304, 64, 3, 3, true, 4));
     test_cases.emplace_back(new test_loop_ctrl_group(2304, 64, 3, 1, true, 4));
     test_cases.emplace_back(new test_loop_ctrl_group(2304, 64, 1, 0, true, 4));
+    test_cases.emplace_back(new test_loop_ctrl_group(2304, 64, 3, 3, true, 16));
+    test_cases.emplace_back(new test_loop_ctrl_group(2304, 64, 1, 0, true, 16));
+    test_cases.emplace_back(new test_loop_ctrl(2304, 64, 16, 2));
     // n = 257: the last pass of the down kernel and the last block of the up kernel are partial
     test_cases.emplace_back(new test_loop_ctrl(257, 40, 3));
     for (int views : { 1, 2 }) {
