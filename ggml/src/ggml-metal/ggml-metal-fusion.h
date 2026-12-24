@@ -98,6 +98,7 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
         int n_idxs,
         int idx,
         ggml_metal_fusion_mode mode,
+        const struct ggml_metal_device_props * props,
         int * n_out);
 
 // the epilogue of a one-token TRELLIS_MM at raw node i: the nodes after it that its output rotation does (dense: the
@@ -140,15 +141,21 @@ bool ggml_metal_trellis_epi_match(const struct ggml_cgraph * gf, int i, ggml_met
 // MUL(msg) -> ADD: dst = cur - tanh(forget)*cur + tanh(gain)*msg; cur and msg are read where the CONTs read them
 typedef struct ggml_metal_loop_ctrl {
     int n_raw;
-    const struct ggml_tensor * cur;  // n values, element stride cs floats
+    const struct ggml_tensor * cur;     // n values per token, element stride cs, token stride ct floats
     const struct ggml_tensor * msg;
-    const struct ggml_tensor * wd;   // [2n, r]
-    const struct ggml_tensor * wf;   // [r, n]
+    const struct ggml_tensor * wd;      // [2n, r]
+    const struct ggml_tensor * wf;      // [r, n]
     const struct ggml_tensor * wg;
-    const struct ggml_tensor * down; // [r]
-    const struct ggml_tensor * dst;  // [n]
+    const struct ggml_tensor * gate_in; // [2n, T] contiguous (nd[2], used for T >= 2)
+    const struct ggml_tensor * down;    // [r, T]
+    const struct ggml_tensor * f_raw;   // [n, T] (nd[4], used for T >= 2)
+    const struct ggml_tensor * g_raw;   // [n, T] (nd[8], used for T >= 2)
+    const struct ggml_tensor * dst;     // [n, T]
     int64_t cs;
+    int64_t ct;
     int64_t ms;
+    int64_t mt;
+    int64_t n_tok;
     float   eps;
 } ggml_metal_loop_ctrl;
 
@@ -170,15 +177,20 @@ typedef struct ggml_metal_depth_mix {
     const struct ggml_tensor * query; // [n, Q]
     const struct ggml_tensor * w;     // the weight of the tail or NULL
     const struct ggml_tensor * dst;
-    const struct ggml_tensor * scr;   // the CONCAT that the kernels skip, their scratch
-    int   n_tg;
+    const struct ggml_tensor * scr;   // the CONCAT memory the multi-TG path uses as scratch, or NULL
+    int   n_tg;   // chunks of channels (multi-TG) or tokens (single-TG)
+    int   multi;  // 1 when the T == 1 multi-TG path is used
     int   norm;
     float eps;
     float scale;
     float eps_tail;
 } ggml_metal_depth_mix;
 
-bool ggml_metal_depth_mix_match(const struct ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode, ggml_metal_depth_mix * dm);
+bool ggml_metal_depth_mix_match(const struct ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode,
+        const struct ggml_metal_device_props * props, ggml_metal_depth_mix * dm);
+
+// whether a T == 1 depth mix of n channels takes the multi-TG channel-chunked path
+bool ggml_metal_depth_mix_multi_tg(const struct ggml_metal_device_props * props, int64_t n);
 
 // one-token attention with a bias per cell taken from a table at the cell's relative position, at raw node i, in any
 // order: CONT(PERMUTE(tab)) -> GET_ROWS(pos) -> RESHAPE -> PERMUTE -> CPY -> ADD(mask), MUL_MAT(k, q),

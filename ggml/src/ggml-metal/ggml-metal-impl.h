@@ -1752,10 +1752,26 @@ typedef struct {
     float    eps;
 } ggml_metal_kargs_loop_ctrl;
 
+typedef struct {
+    int32_t  n;
+    int32_t  T;
+    int64_t  cs;
+    int64_t  ct;
+    int64_t  ms;
+    int64_t  mt;
+    float    eps;
+} ggml_metal_kargs_loop_ctrl_batched;
+
 // the most rows and queries of a fused depth mix
-#define GGML_METAL_DEPTH_MIX_MAX_B 9
+#define GGML_METAL_DEPTH_MIX_MAX_B 16
 #define GGML_METAL_DEPTH_MIX_MAX_Q 4
-#define GGML_METAL_DEPTH_MIX_NTH   256
+// channels per threadgroup of the multi-TG T == 1 depth mix, and the minimum GPU core count that uses it
+#define GGML_METAL_DEPTH_MIX_NTH 256
+#define GGML_METAL_DEPTH_MIX_MIN_CORES 16
+// FC_trellis_epi bits of the depth mix kernels (bits 0 and 1 are also runtime flags of kernel_depth_mix)
+#define GGML_METAL_DEPTH_MIX_NORM 1
+#define GGML_METAL_DEPTH_MIX_TAIL 2
+#define GGML_METAL_DEPTH_MIX_Q1   4
 
 typedef struct {
     int32_t  n;
