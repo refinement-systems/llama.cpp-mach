@@ -8199,7 +8199,12 @@ static int ggml_metal_trellis_sv_shared(const ggml_tensor * desc, const ggml_ten
 
 static ggml_metal_trellis_launch ggml_metal_trellis_mm_launch(ggml_metal_op_t ctx, const ggml_tensor * op) {
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
-    const int64_t n_cores = 8; // M1-calibrated schedule; adaptive per-device widening regressed M3 Pro decode
+    // test/ablation override: GGML_METAL_TRELLIS_NCORES (e.g. 8, 12, 16; default 8)
+    static const int64_t n_cores = []() -> int64_t {
+        const char * e = getenv("GGML_METAL_TRELLIS_NCORES");
+        const int64_t v = e ? atoll(e) : 0;
+        return v > 0 ? v : 8;
+    }();
 
     const ggml_tensor * desc  = op->src[1];
     const ggml_tensor * signs = op->src[3];

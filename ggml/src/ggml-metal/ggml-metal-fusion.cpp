@@ -1488,8 +1488,18 @@ int ggml_metal_loop_ctrl_group_match(const ggml_cgraph * gf, int i, ggml_metal_f
 // ---- depth mix -------------------------------------------------------------
 
 bool ggml_metal_depth_mix_multi_tg(const struct ggml_metal_device_props * props, int64_t n) {
-    return n > GGML_METAL_DEPTH_MIX_NTH && props &&
-        ggml_metal_device_est_gpu_cores(props->device_id) >= GGML_METAL_DEPTH_MIX_MIN_CORES;
+    if (n <= GGML_METAL_DEPTH_MIX_NTH) {
+        return false;
+    }
+    // test/ablation override: 0 forces the single-TG path, 1 forces the multi-TG path
+    static const int override = []() {
+        const char * e = getenv("GGML_METAL_DEPTH_MIX_MULTI_TG");
+        return e ? atoi(e) : -1;
+    }();
+    if (override >= 0) {
+        return override != 0;
+    }
+    return props && ggml_metal_device_est_gpu_cores(props->device_id) >= GGML_METAL_DEPTH_MIX_MIN_CORES;
 }
 
 bool ggml_metal_depth_mix_match(const ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode,
