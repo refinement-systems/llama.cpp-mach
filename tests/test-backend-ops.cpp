@@ -5098,6 +5098,7 @@ struct test_rel_attn : public test_case {
     const bool    fill;
     const bool    masked; // the first 512 cells masked, so a chunk of cells may have every cell masked
     const bool    vrows;
+    const int     voff;   // the F16 element offset of the transposed (!vrows) V view: 2 makes view_offs % 8 == 4
 
     std::vector<ggml_tensor *> verify;
 
@@ -5114,12 +5115,15 @@ struct test_rel_attn : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR9(D, H, H_kv, n_kv, n_pos, n_rel, fill, masked, vrows);
+        return VARS_TO_STR9(D, H, H_kv, n_kv, n_pos, n_rel, fill, masked, vrows) +
+               (voff ? ",voff=" + std::to_string(voff) : "");
     }
 
     test_rel_attn(int64_t D = 128, int64_t H = 24, int64_t H_kv = 8, int64_t n_kv = 256, int64_t n_pos = 1025, int64_t n_rel = 16,
-            bool fill = true, bool masked = false, bool vrows = false)
-        : D(D), H(H), H_kv(H_kv), n_kv(n_kv), n_pos(n_pos), n_rel(n_rel), fill(fill), masked(masked), vrows(vrows) {}
+            bool fill = true, bool masked = false, bool vrows = false, int voff = 0)
+        : D(D), H(H), H_kv(H_kv), n_kv(n_kv), n_pos(n_pos), n_rel(n_rel), fill(fill), masked(masked), vrows(vrows), voff(voff) {
+        GGML_ASSERT(vrows || voff >= 0);
+    }
 
     void initialize_tensors(ggml_context * ctx) override {
         std::mt19937 gen(0x7E1A);
@@ -5154,7 +5158,10 @@ struct test_rel_attn : public test_case {
         const int64_t n_cells = n_kv + 64;
 
         ggml_tensor * kc = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, H_kv, n_cells);
-        ggml_tensor * vc = vrows ? ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, H_kv, n_cells) : ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_cells, D*H_kv);
+        // a nonzero voff pads the row to a multiple of 4 elements so the vec4 path still triggers
+        const int64_t vpad = !vrows && voff > 0 ? 4 : 0;
+        ggml_tensor * vc = vrows ? ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, H_kv, n_cells)
+                                 : ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_cells + vpad, D*H_kv);
         ggml_tensor * qs = ggml_scale(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D*H), 1.0f);
         ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_kv);
         ggml_set_name(pos, "pos");
@@ -5199,7 +5206,7 @@ struct test_rel_attn : public test_case {
         ggml_tensor * q = ggml_permute(ctx, ggml_reshape_3d(ctx, qs, D, H, 1), 0, 2, 1, 3);
         ggml_tensor * k = ggml_view_3d(ctx, kc, D, n_kv, H_kv, kc->nb[2], kc->nb[1], 0);
         ggml_tensor * v = vrows ? ggml_cont(ctx, ggml_transpose(ctx, ggml_view_3d(ctx, vc, D, n_kv, H_kv, vc->nb[2], vc->nb[1], 0)))
-                                : ggml_view_3d(ctx, vc, n_kv, D, H_kv, vc->nb[1], vc->nb[1]*D, 0);
+                                : ggml_view_3d(ctx, vc, n_kv, D, H_kv, vc->nb[1], vc->nb[1]*D, (size_t) voff*sizeof(ggml_fp16_t));
 
         ggml_tensor * bias = ggml_get_rows(ctx, ggml_cont(ctx, ggml_permute(ctx, tab, 1, 0, 2, 3)), pos);
         bias = ggml_cast(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, bias, H, n_kv, 1, 1), 2, 0, 1, 3), GGML_TYPE_F32);
@@ -5215,6 +5222,140 @@ struct test_rel_attn : public test_case {
             ggml_build_forward_expand(gf, later);
             verify.push_back(later);
         }
+        verify.push_back(out);
+        return out;
+    }
+};
+
+// one-token FLASH_ATTN_EXT + optional SET_ROWS (F16 or Q8_0) + optional inline REL_BIAS + optional FILL sinks
+struct test_rel_attn_fa : public test_case {
+    const int64_t   D, H, H_kv, n_kv, n_pos, n_rel, sr_cell;
+    const ggml_type kv_type;
+    const bool      fill, masked, mask_f16, with_sr, zero_sr;
+
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "REL_ATTN_FA";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    double max_nmse_err() override {
+        return kv_type == GGML_TYPE_Q8_0 ? 5e-5 : 1e-6;
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR12(D, H, H_kv, n_kv, n_pos, n_rel, sr_cell, kv_type, fill, masked, mask_f16, with_sr) +
+               (zero_sr ? ",zero_sr=1" : "");
+    }
+
+    test_rel_attn_fa(int64_t D = 128, int64_t H = 24, int64_t H_kv = 8, int64_t n_kv = 256, int64_t n_pos = 1025,
+            int64_t n_rel = 16, ggml_type kv_type = GGML_TYPE_Q8_0, bool fill = true, bool masked = false,
+            bool mask_f16 = true, bool with_sr = true, int64_t sr_cell = -1, bool zero_sr = false)
+        : D(D), H(H), H_kv(H_kv), n_kv(n_kv), n_pos(n_pos), n_rel(n_rel),
+          sr_cell(sr_cell < 0 ? n_kv - 1 : sr_cell), kv_type(kv_type), fill(fill), masked(masked),
+          mask_f16(mask_f16), with_sr(with_sr), zero_sr(zero_sr) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x7E1B);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != NULL) {
+                continue;
+            }
+            if (strcmp(t->name, "pos") == 0) {
+                std::vector<int32_t> pos(n_kv);
+                for (int64_t i = 0; i < n_kv; ++i) {
+                    pos[i] = (int32_t) (gen() % n_pos);
+                }
+                ggml_backend_tensor_set(t, pos.data(), 0, n_kv*sizeof(int32_t));
+            } else if (strcmp(t->name, "mask") == 0) {
+                std::vector<float> mf(n_kv);
+                for (int64_t i = 0; i < n_kv; ++i) {
+                    mf[i] = (masked && i < 512) || gen() % 7 == 0 ? -INFINITY : 0.0f;
+                }
+                mf[sr_cell] = 0.0f;
+                if (mask_f16) {
+                    std::vector<ggml_fp16_t> mh(n_kv);
+                    for (int64_t i = 0; i < n_kv; ++i) {
+                        mh[i] = ggml_fp32_to_fp16(mf[i]);
+                    }
+                    ggml_backend_tensor_set(t, mh.data(), 0, n_kv*sizeof(ggml_fp16_t));
+                } else {
+                    ggml_backend_tensor_set(t, mf.data(), 0, n_kv*sizeof(float));
+                }
+            } else if (strcmp(t->name, "idx") == 0) {
+                ggml_backend_tensor_set(t, &sr_cell, 0, sizeof(sr_cell));
+            } else if (zero_sr && (strcmp(t->name, "kcur_in") == 0 || strcmp(t->name, "vcur_in") == 0)) {
+                std::vector<float> z(ggml_nelements(t), 0.0f);
+                ggml_backend_tensor_set(t, z.data(), 0, z.size()*sizeof(float));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        const int64_t n_cells = n_kv + 64;
+
+        ggml_tensor * kc   = ggml_new_tensor_3d(ctx, kv_type, D, H_kv, n_cells);
+        ggml_tensor * vc   = ggml_new_tensor_3d(ctx, kv_type, D, H_kv, n_cells);
+        ggml_tensor * qs   = ggml_scale(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D*H), 1.0f);
+        ggml_tensor * pos  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, 1);
+        ggml_set_name(pos, "pos");
+        ggml_tensor * mask = ggml_new_tensor_4d(ctx, mask_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32, n_kv, 1, 1, 1);
+        ggml_set_name(mask, "mask");
+
+        ggml_tensor * tab;
+        if (n_rel == 0) {
+            tab = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_pos, H, 1);
+        } else {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_rel, n_pos - 1);
+            ggml_tensor * r = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_rel, H), 1.0f);
+            ggml_tensor * s = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, H), 1.0f);
+            if (gf) {
+                ggml_build_forward_expand(gf, r);
+                ggml_build_forward_expand(gf, s);
+            }
+            tab = ggml_sub(ctx, ggml_mul_mat(ctx, ggml_pad(ctx, w, 0, 1, 0, 0), r), s);
+        }
+        if (gf) {
+            ggml_build_forward_expand(gf, qs);
+        }
+        ggml_tensor * sinks = fill ? ggml_fill(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H), 0.0f)
+                                   : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+
+        if (with_sr && gf) {
+            ggml_tensor * idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
+            ggml_set_name(idx, "idx");
+            ggml_tensor * kin = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D*H_kv, 1);
+            ggml_tensor * vin = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D*H_kv, 1);
+            ggml_set_name(kin, "kcur_in");
+            ggml_set_name(vin, "vcur_in");
+            ggml_tensor * kcur = ggml_scale(ctx, kin, 1.0f);
+            ggml_tensor * vcur = ggml_scale(ctx, vin, 1.0f);
+            ggml_build_forward_expand(gf, kcur);
+            ggml_build_forward_expand(gf, vcur);
+            ggml_tensor * sk = ggml_set_rows(ctx, ggml_view_2d(ctx, kc, D*H_kv, n_cells, kc->nb[2], 0), kcur, idx);
+            ggml_tensor * sv = ggml_set_rows(ctx, ggml_view_2d(ctx, vc, D*H_kv, n_cells, vc->nb[2], 0), vcur, idx);
+            ggml_build_forward_expand(gf, sk);
+            ggml_build_forward_expand(gf, sv);
+            verify.push_back(sk);
+            verify.push_back(sv);
+        }
+
+        ggml_tensor * q = ggml_permute(ctx, ggml_reshape_3d(ctx, qs, D, H, 1), 0, 2, 1, 3);
+        ggml_tensor * k = ggml_view_3d(ctx, kc, D, n_kv, H_kv, kc->nb[2], kc->nb[1], 0);
+        ggml_tensor * v = ggml_view_3d(ctx, vc, D, n_kv, H_kv, vc->nb[2], vc->nb[1], 0);
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f/sqrtf((float) D), 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_sinks(out, sinks);
+        ggml_flash_attn_ext_set_bias(out, tab, pos);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
         verify.push_back(out);
         return out;
     }
@@ -14521,6 +14662,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rel_attn(128, 24, 8, 256, 1025, 16, true, false, true)); // V cached like K
     test_cases.emplace_back(new test_rel_attn(128, 24, 8, 1300, 1025, 16, true, true, true));
     test_cases.emplace_back(new test_rel_attn(64, 8, 2, 100, 40, 7, false, false, true));
+    // the transposed V view starting 4 bytes past an 8 byte boundary: the !v_rows packed_half4 load path
+    test_cases.emplace_back(new test_rel_attn(128, 24, 8, 256, 1025, 16, true, false, false, 2));
+    // FLASH_ATTN_EXT (ne01 == 1) + SET_ROWS (F16/Q8_0, incl. zero block & ring-buffer wrap) + inline REL_BIAS + long KV (n_c > 32)
+    test_cases.emplace_back(new test_rel_attn_fa(128, 24, 8,  256, 1025, 16, GGML_TYPE_F16,  true,  false, true,  true));
+    test_cases.emplace_back(new test_rel_attn_fa(128, 24, 8,  256, 1025, 16, GGML_TYPE_Q8_0, true,  false, true,  true));
+    test_cases.emplace_back(new test_rel_attn_fa(128, 24, 8,  256, 1025, 16, GGML_TYPE_Q8_0, false, false, true,  true, 17, true));
+    test_cases.emplace_back(new test_rel_attn_fa(128, 24, 8, 1300, 1025, 16, GGML_TYPE_F16,  true,  true,  true,  true, 600));
+    test_cases.emplace_back(new test_rel_attn_fa(128, 24, 8, 1300, 1025, 16, GGML_TYPE_Q8_0, true,  true,  true,  true, 600));
+    test_cases.emplace_back(new test_rel_attn_fa(128, 24, 8, 9000, 1025, 16, GGML_TYPE_Q8_0, true,  true,  true,  true, 4096));
+    test_cases.emplace_back(new test_rel_attn_fa( 64,  8, 2,  600,   40,  7, GGML_TYPE_Q8_0, false, false, true,  true, 280));
+    test_cases.emplace_back(new test_rel_attn_fa(192,  6, 2,  600, 1025, 16, GGML_TYPE_Q8_0, true,  false, true,  true, 280));
+    // D = 256 with a KV chunk boundary at 513 cells (single and multiple chunks)
+    test_cases.emplace_back(new test_rel_attn_fa(256,  8, 2,  513, 1025, 16, GGML_TYPE_F16,  true,  false, true,  true));
+    test_cases.emplace_back(new test_rel_attn_fa(256,  8, 2,  513, 1025, 16, GGML_TYPE_Q8_0, true,  false, true,  true));
+    test_cases.emplace_back(new test_rel_attn_fa(256,  8, 2, 1300, 1025, 16, GGML_TYPE_Q8_0, true,  false, true,  true));
     test_cases.emplace_back(new test_rel_bias(4, 7, 4, 63, 8201));     // several column tiles per block and a partial last tile
     test_cases.emplace_back(new test_rel_bias(5, 37, 1, 6, 11));       // K < 16 and a partial last column tile
     test_cases.emplace_back(new test_rel_bias(17, 50, 1, 6, 3));       // K > 16 takes the unfused path, the case checks only the result
