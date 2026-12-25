@@ -1713,7 +1713,14 @@ typedef struct {
 // decode paths of the one-token trellis matmul, a pipeline each (FC_trellis_paths bits)
 #define GGML_METAL_TRELLIS_PATH_HASH  1 // kind 0 at 1-4 bits
 #define GGML_METAL_TRELLIS_PATH_VHASH 2 // the 4-wide kind at 2-10 bits
-#define GGML_METAL_TRELLIS_PATH_ANY   4 // the other kinds and widths
+#define GGML_METAL_TRELLIS_PATH_ANY   4 // other HASH/VHASH widths
+#define GGML_METAL_TRELLIS_PATH_NVFP4 8 // kind 2 (NVFP4)
+
+// specialization flags for kernel_trellis_mv (FC_trellis_epi bits)
+#define GGML_METAL_TRELLIS_MV_HAS_IDS  1
+#define GGML_METAL_TRELLIS_MV_HAS_RBS  2
+#define GGML_METAL_TRELLIS_MV_COLG_ON  4
+#define GGML_METAL_TRELLIS_MV_COLG_OFF 8
 
 typedef struct {
     int32_t  K;
