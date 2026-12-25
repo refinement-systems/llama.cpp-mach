@@ -1787,6 +1787,7 @@ typedef struct {
     int32_t  rb;
     int32_t  n_rel;
     int32_t  n_pw;
+    int32_t  n_bins;
     int32_t  sr;
     int32_t  v_rows;
     uint64_t nb_w1;
@@ -1801,6 +1802,13 @@ typedef struct {
     uint64_t nb_t0;
     uint64_t nb_t1;
 } ggml_metal_kargs_rel_attn;
+
+typedef struct {
+    int32_t  K;
+    int32_t  nrows_w;
+    int32_t  nrows;
+    int64_t  ncols;
+} ggml_metal_kargs_rel_bias;
 
 typedef struct {
     int64_t  np;
