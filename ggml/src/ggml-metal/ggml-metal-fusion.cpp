@@ -3,6 +3,7 @@
 #include "ggml-metal-common.h"
 #include "ggml-metal-device.h"
 #include "ggml-metal-impl.h"
+#include "ggml-metal-ops.h"
 
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
@@ -1557,8 +1558,219 @@ static int ggml_metal_fusion_use_count(const ggml_cgraph * gf, const ggml_tensor
     return h != GGML_HASHSET_FULL && ggml_bitset_get(gf->visited_hash_set.used, h) ? gf->use_counts[h] : 0;
 }
 
+static bool ggml_metal_rel_attn_match_fa(const ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode, ggml_metal_rel_attn * ra) {
+    const ggml_tensor * node = gf->nodes[i];
+    const int n_nodes = gf->n_nodes;
+    int ifa = -1;
+    if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+        ifa = i;
+    } else if (node->op == GGML_OP_SET_ROWS) {
+        for (int j = i + 1; j < std::min(n_nodes, i + 16); ++j) {
+            if (gf->nodes[j]->op == GGML_OP_FLASH_ATTN_EXT) {
+                ifa = j;
+                break;
+            }
+            if (gf->nodes[j]->op != GGML_OP_SET_ROWS && gf->nodes[j]->op != GGML_OP_FILL && !ggml_op_is_empty(gf->nodes[j]->op)) {
+                break;
+            }
+        }
+    }
+    if (ifa < 0) {
+        return false;
+    }
+
+    const ggml_tensor * fa = gf->nodes[ifa];
+    if (!ggml_flash_attn_ext_bias_is_indexed(fa)) {
+        return false;
+    }
+    const ggml_tensor * q    = fa->src[0];
+    const ggml_tensor * k    = fa->src[1];
+    const ggml_tensor * v    = fa->src[2];
+    const ggml_tensor * mask = fa->src[3];
+    const ggml_tensor * sk   = fa->src[4];
+    const ggml_tensor * rows = fa->src[5];
+    const ggml_tensor * tab  = fa->src[6];
+    const ggml_tensor * pos  = fa->src[7];
+    if (!q || !k || !v || !mask || !sk || rows || !tab || !pos) {
+        return false;
+    }
+    if (ggml_get_op_params_f32(fa, 1) != 0.0f || ggml_get_op_params_f32(fa, 2) != 0.0f) {
+        return false;
+    }
+
+    const bool kv_q8_0 = k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0;
+    const bool kv_f16  = k->type == GGML_TYPE_F16  && v->type == GGML_TYPE_F16;
+    if (!kv_f16 && !kv_q8_0) {
+        return false;
+    }
+
+    const int64_t D    = q->ne[0];
+    const int64_t H    = q->ne[2];
+    const int64_t n_kv = k->ne[1];
+    const int64_t H_kv = k->ne[2];
+    const size_t  kv_ts = ggml_type_size(k->type);
+    const int64_t kv_bs = ggml_blck_size(k->type);
+    if (q->type != GGML_TYPE_F32 || q->nb[0] != 4 || q->ne[1] != 1 || q->ne[3] != 1 ||
+        k->nb[0] != kv_ts || v->nb[0] != kv_ts ||
+        k->ne[0] != D || k->ne[3] != 1 || v->ne[0] != D || v->ne[1] != n_kv || v->ne[2] != H_kv || v->ne[3] != 1 ||
+        H_kv == 0 || H % H_kv != 0 || H/H_kv > GGML_METAL_REL_ATTN_MAX_R || D % 32 != 0 || D > 256 ||
+        (mask->type != GGML_TYPE_F16 && mask->type != GGML_TYPE_F32) || mask->nb[0] != ggml_type_size(mask->type) ||
+        mask->ne[0] < n_kv || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+        sk->type != GGML_TYPE_F32 || ggml_nelements(sk) != H || !ggml_is_contiguous(sk) ||
+        tab->type != GGML_TYPE_F32 || tab->nb[0] != 4 || tab->ne[1] != H || tab->ne[2] != 1 || tab->ne[3] != 1 ||
+        pos->type != GGML_TYPE_I32 || !ggml_is_contiguous(pos) || pos->ne[0] != n_kv || ggml_nelements(pos) != n_kv ||
+        fa->type != GGML_TYPE_F32 || !ggml_is_contiguous(fa) || ggml_nelements(fa) != D*H) {
+        return false;
+    }
+
+    const ggml_tensor * fill = nullptr;
+    const ggml_tensor * st_k = nullptr;
+    const ggml_tensor * st_v = nullptr;
+    for (int j = i; j < ifa; ++j) {
+        const ggml_tensor * t = gf->nodes[j];
+        if (t == sk && t->op == GGML_OP_FILL && ggml_is_contiguous(t)) {
+            fill = t;
+            continue;
+        }
+        if (t->op == GGML_OP_SET_ROWS && t->view_src) {
+            if (!st_k && t->view_src == k->view_src) {
+                st_k = t;
+                continue;
+            }
+            if (!st_v && t->view_src == v->view_src) {
+                st_v = t;
+                continue;
+            }
+        }
+        if (!ggml_op_is_empty(t->op)) {
+            return false;
+        }
+    }
+    if ((st_k == nullptr) != (st_v == nullptr) || (node != fa && node != st_k && node != st_v)) {
+        return false;
+    }
+
+    if (st_k) {
+        const ggml_tensor * kcur = st_k->src[0];
+        const ggml_tensor * kidx = st_k->src[1];
+        const ggml_tensor * vcur = st_v->src[0];
+        const ggml_tensor * vidx = st_v->src[1];
+        const int64_t n_gqa = D*H_kv;
+        const size_t  row_head_bytes = (size_t) (D/kv_bs)*kv_ts;
+        if (kcur->type != GGML_TYPE_F32 || !ggml_is_contiguous(kcur) || ggml_nelements(kcur) != n_gqa ||
+            kidx->type != GGML_TYPE_I64 || ggml_nelements(kidx) != 1 ||
+            st_k->type != k->type || st_k->ne[0] != n_gqa || st_k->nb[1] != k->nb[1] || st_k->view_offs != k->view_offs ||
+            k->nb[2] != row_head_bytes ||
+            vcur->type != GGML_TYPE_F32 || !ggml_is_contiguous(vcur) || ggml_nelements(vcur) != n_gqa ||
+            vidx->type != GGML_TYPE_I64 || ggml_nelements(vidx) != 1 ||
+            st_v->type != v->type || st_v->ne[0] != n_gqa || st_v->nb[1] != v->nb[1] || st_v->view_offs != v->view_offs ||
+            v->nb[2] != row_head_bytes ||
+            ggml_metal_fusion_use_count(gf, st_k) != 0 || ggml_metal_fusion_use_count(gf, st_v) != 0 ||
+            ((st_k->flags | st_v->flags) & GGML_TENSOR_FLAG_OUTPUT)) {
+            return false;
+        }
+    }
+
+    // inline REL_BIAS: tab = SUB(MUL_MAT(PAD(w), r), s) read only by fa
+    const ggml_tensor * rw   = nullptr;
+    const ggml_tensor * rr   = nullptr;
+    const ggml_tensor * rb   = nullptr;
+    const ggml_tensor * rsub = (tab->op == GGML_OP_SUB && tab->src[0]->op == GGML_OP_MUL_MAT && tab->src[0]->src[0]->op == GGML_OP_PAD) ? tab : nullptr;
+    if (rsub) {
+        const ggml_tensor * bm = rsub->src[0];
+        const ggml_tensor * pd = bm->src[0];
+        const ggml_tensor * w  = pd->src[0];
+        const ggml_tensor * r  = bm->src[1];
+        const ggml_tensor * sv = rsub->src[1];
+        bool pad_ok = ggml_get_op_params_i32(pd, 3) == 1 && ggml_get_op_params_i32(pd, 8) == 0;
+        for (int p = 0; p < 8; ++p) {
+            pad_ok = pad_ok && (p == 3 || ggml_get_op_params_i32(pd, p) == 0);
+        }
+        if (pad_ok && w->type == GGML_TYPE_F32 && w->nb[0] == 4 && w->ne[2] == 1 && w->ne[3] == 1 && w->ne[0] <= 32 &&
+            pd->ne[0] == w->ne[0] && pd->ne[1] == w->ne[1] + 1 && pd->type == GGML_TYPE_F32 &&
+            r->type == GGML_TYPE_F32 && ggml_is_contiguous(r) && r->ne[0] == w->ne[0] && ggml_nelements(r) == w->ne[0]*H &&
+            !ggml_get_src_scale(bm, 0) && !ggml_get_src_scale(bm, 1) && bm->type == GGML_TYPE_F32 &&
+            bm->ne[0] == pd->ne[1] && bm->ne[1] == H && bm->ne[2] == 1 && bm->ne[3] == 1 &&
+            rsub->type == GGML_TYPE_F32 && ggml_are_same_shape(rsub, bm) && ggml_is_contiguous(rsub) &&
+            sv->type == GGML_TYPE_F32 && ggml_is_contiguous(sv) && sv->ne[0] == 1 && ggml_nelements(sv) == H &&
+            ggml_metal_fusion_use_count(gf, pd) == 1 && ggml_metal_fusion_use_count(gf, bm) == 1 &&
+            ggml_metal_fusion_use_count(gf, rsub) == 1 &&
+            !((pd->flags | bm->flags | rsub->flags) & GGML_TENSOR_FLAG_OUTPUT)) {
+            rw = w;
+            rr = r;
+            rb = sv;
+        } else {
+            rsub = nullptr;
+        }
+    }
+
+    // partial sums fit in FLASH_ATTN_EXT's pre-allocated extra_tmp (scaled for ne01 == 1 so C = 256 holds at all KV depths)
+    const size_t  extra_tmp = ggml_metal_op_flash_attn_ext_extra_tmp(fa);
+    const int64_t max_nc    = (int64_t) (extra_tmp / ((size_t) H*(D + 2)*sizeof(float)));
+    if (max_nc < 1) {
+        return false;
+    }
+    const int64_t R    = H/H_kv;
+    const int64_t C    = std::min<int64_t>(n_kv, std::max<int64_t>(256, GGML_PAD((n_kv + max_nc - 1)/max_nc, 32)));
+    const int64_t n_c  = (n_kv + C - 1)/C;
+    const int64_t nsg  = n_c > 1 ? 4 : 8;
+    const size_t  smem = GGML_PAD(std::max<size_t>((size_t) (R*C + 2*nsg*R), (size_t) (nsg*D))*sizeof(float), 16);
+    if (n_c > max_nc || smem > 32768) {
+        return false;
+    }
+
+    ra->n_raw    = ifa + 1 - i;
+    ra->q        = q;
+    ra->k        = k;
+    ra->v        = v;
+    ra->tab      = tab;
+    ra->pos      = pos;
+    ra->mask     = mask;
+    ra->sinks    = sk;
+    ra->fill     = fill;
+    ra->part     = fa;
+    ra->vcont    = nullptr;
+    ra->dst      = fa;
+    ra->C        = (int) C;
+    ra->n_c      = (int) n_c;
+    ra->scale    = ggml_get_op_params_f32(fa, 0);
+    ra->rw       = rw;
+    ra->rr       = rr;
+    ra->rs       = rb;
+    ra->rsub     = rsub;
+    ra->sk       = st_k;
+    ra->sv       = st_v;
+    ra->is_fa    = true;
+    ra->mask_f16 = mask->type == GGML_TYPE_F16;
+    ra->kv_q8_0  = kv_q8_0;
+
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        return true;
+    }
+
+    const ggml_tensor * ins[] = { q, k, v, rw ? nullptr : tab, pos, mask, fill ? nullptr : sk, rw, rr, rb,
+        st_k ? st_k->src[0] : nullptr, st_k ? st_k->src[1] : nullptr, st_v ? st_v->src[0] : nullptr, st_v ? st_v->src[1] : nullptr };
+    const ggml_tensor * outs[] = { fa, fill, st_k, st_v };
+    for (const ggml_tensor * o : outs) {
+        if (!o) {
+            continue;
+        }
+        for (const ggml_tensor * in : ins) {
+            if (in && !((o == st_k && in == k) || (o == st_v && in == v)) && ggml_metal_fusion_overlap(o, in)) {
+                return false;
+            }
+        }
+    }
+    return !(fill && ggml_metal_fusion_overlap(fill, fa));
+}
+
 bool ggml_metal_rel_attn_match(const ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode, ggml_metal_rel_attn * ra) {
     const ggml_tensor * node = gf->nodes[i];
+    if (node->op == GGML_OP_FLASH_ATTN_EXT || node->op == GGML_OP_SET_ROWS) {
+        if (ggml_metal_rel_attn_match_fa(gf, i, mode, ra)) {
+            return true;
+        }
+    }
     if (node->op != GGML_OP_CONT && node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_SET_ROWS) {
         return false;
     }
@@ -1781,9 +1993,16 @@ bool ggml_metal_rel_attn_match(const ggml_cgraph * gf, int i, ggml_metal_fusion_
     // a threadgroup per kv head and chunk of C cells, the partial sums of more chunks in the memory of vcont, else of the
     // scores; with vcont chunks of 64 cells
     const ggml_tensor * part = vcont ? vcont : kq;
-    int64_t C = std::min<int64_t>(n_kv, GGML_METAL_REL_ATTN_C);
+    int64_t C = std::min<int64_t>(n_kv, std::max<int64_t>(GGML_METAL_REL_ATTN_C, 2*(D + 2)));
     if (vcont) {
         C = std::min<int64_t>(n_kv, 64);
+    } else {
+        // Increase threadgroup parallelism across medium/long KV depths while keeping
+        // n_c * H * (D + 2) * sizeof(float) <= ggml_nbytes(part) across D <= 256.
+        const int64_t c_cand = std::max<int64_t>(256, GGML_PAD((3*(D + 2) + 1)/2, 32));
+        if (n_kv >= 2*c_cand) {
+            C = std::min<int64_t>(C, c_cand);
+        }
     }
     const int64_t n_c = (n_kv + C - 1)/C;
     if (n_c > 1 && (size_t) (n_c*H*(D + 2))*sizeof(float) > ggml_nbytes(part)) {
@@ -1809,8 +2028,11 @@ bool ggml_metal_rel_attn_match(const ggml_cgraph * gf, int i, ggml_metal_fusion_
     ra->rr    = rr;
     ra->rs    = rb;
     ra->rsub  = rsub;
-    ra->sk    = st_k;
-    ra->sv    = st_v;
+    ra->sk       = st_k;
+    ra->sv       = st_v;
+    ra->is_fa    = false;
+    ra->mask_f16 = false;
+    ra->kv_q8_0  = false;
 
     if (mode == GGML_METAL_FUSION_STRUCTURAL) {
         return true;
@@ -1848,22 +2070,64 @@ bool ggml_metal_rel_bias_match(const ggml_cgraph * gf, int i, ggml_metal_fusion_
     }
     const ggml_tensor * sub = gf->nodes[i + 2];
 
-    // the attention starts at the CONT of the table or at a CONT, MUL_MAT or SET_ROWS a few nodes before it
+    // the attention starts at the CONT of the table, at FLASH_ATTN_EXT, or at a CONT, MUL_MAT or SET_ROWS a few nodes before it
     for (int j = i + 3; j < std::min(gf->n_nodes, i + 96); ++j) {
         const ggml_tensor * t = gf->nodes[j];
-        const bool ct = t->op == GGML_OP_CONT && t->src[0]->op == GGML_OP_PERMUTE && t->src[0]->src[0] == sub;
-        if (t->op != GGML_OP_CONT && t->op != GGML_OP_MUL_MAT && t->op != GGML_OP_SET_ROWS) {
+        const bool ct = (t->op == GGML_OP_CONT && t->src[0]->op == GGML_OP_PERMUTE && t->src[0]->src[0] == sub) ||
+                        (t->op == GGML_OP_FLASH_ATTN_EXT && t->src[6] == sub);
+        if (t->op != GGML_OP_CONT && t->op != GGML_OP_MUL_MAT && t->op != GGML_OP_SET_ROWS && t->op != GGML_OP_FLASH_ATTN_EXT) {
             continue;
         }
         ggml_metal_rel_attn ra;
-        if (ggml_metal_rel_attn_match(gf, j, mode, &ra)) {
-            return ra.rsub == sub;
+        if (ggml_metal_rel_attn_match(gf, j, mode, &ra) && ra.rsub == sub) {
+            return true;
         }
         if (ct) {
             break;
         }
     }
     return false;
+}
+
+bool ggml_metal_rel_bias_standalone_match(const ggml_cgraph * gf, int i, ggml_metal_fusion_mode mode, ggml_metal_rel_bias * rb) {
+    if (i + 3 > gf->n_nodes || gf->nodes[i]->op != GGML_OP_PAD || gf->nodes[i + 1]->op != GGML_OP_MUL_MAT ||
+        gf->nodes[i + 1]->src[0] != gf->nodes[i] || gf->nodes[i + 2]->op != GGML_OP_SUB || gf->nodes[i + 2]->src[0] != gf->nodes[i + 1]) {
+        return false;
+    }
+    const ggml_tensor * pd  = gf->nodes[i];
+    const ggml_tensor * bm  = gf->nodes[i + 1];
+    const ggml_tensor * sub = gf->nodes[i + 2];
+    const ggml_tensor * w   = pd->src[0];
+    const ggml_tensor * r   = bm->src[1];
+    const ggml_tensor * s   = sub->src[1];
+    if (!w || !r || !s) {
+        return false;
+    }
+    bool pad_ok = ggml_get_op_params_i32(pd, 3) >= 0 && ggml_get_op_params_i32(pd, 8) == 0;
+    for (int p = 0; p < 8; ++p) {
+        pad_ok = pad_ok && (p == 3 || ggml_get_op_params_i32(pd, p) == 0);
+    }
+    const int64_t ncols = ggml_nrows(sub);
+    if (!pad_ok || w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || w->ne[0] <= 0 || w->ne[0] > 16 || w->ne[2] != 1 || w->ne[3] != 1 ||
+        pd->type != GGML_TYPE_F32 || pd->ne[0] != w->ne[0] || pd->ne[1] < w->ne[1] ||
+        r->type != GGML_TYPE_F32 || !ggml_is_contiguous(r) || r->ne[0] != w->ne[0] || ggml_nrows(r) != ncols ||
+        ggml_get_src_scale(bm, 0) || ggml_get_src_scale(bm, 1) || bm->type != GGML_TYPE_F32 || !ggml_is_contiguous(bm) || bm->ne[0] != pd->ne[1] ||
+        sub->type != GGML_TYPE_F32 || !ggml_are_same_shape(sub, bm) || !ggml_is_contiguous(sub) ||
+        s->type != GGML_TYPE_F32 || !ggml_is_contiguous(s) || s->ne[0] != 1 || ggml_nelements(s) != ncols ||
+        ggml_metal_fusion_use_count(gf, pd) != 1 || ggml_metal_fusion_use_count(gf, bm) != 1 ||
+        ((pd->flags | bm->flags) & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (ggml_metal_fusion_overlap(sub, w) || ggml_metal_fusion_overlap(sub, r) || ggml_metal_fusion_overlap(sub, s)) {
+            return false;
+        }
+    }
+    rb->w   = w;
+    rb->r   = r;
+    rb->s   = s;
+    rb->dst = sub;
+    return true;
 }
 
 // a dense one-token trellis matmul: the tile kernel, its input rotated into its scratch first
@@ -2010,7 +2274,8 @@ static int ggml_metal_fusion_custom(const ggml_cgraph * gf, int i, ggml_metal_fu
             } break;
         case GGML_OP_PAD:
             {
-                if (ggml_metal_rel_bias_match(gf, i, mode)) {
+                ggml_metal_rel_bias rb;
+                if (ggml_metal_rel_bias_match(gf, i, mode) || ggml_metal_rel_bias_standalone_match(gf, i, mode, &rb)) {
                     *id = GGML_METAL_FUSION_REL_BIAS;
                     return 3;
                 }
@@ -2029,6 +2294,7 @@ static int ggml_metal_fusion_custom(const ggml_cgraph * gf, int i, ggml_metal_fu
         case GGML_OP_RMS_NORM:
         case GGML_OP_MUL_MAT:
         case GGML_OP_SET_ROWS:
+        case GGML_OP_FLASH_ATTN_EXT:
             {
                 ggml_metal_rel_attn ra;
                 if (ggml_metal_rel_attn_match(gf, i, mode, &ra)) {

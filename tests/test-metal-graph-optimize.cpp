@@ -326,13 +326,71 @@ static bool check_flash_attn_rel_bias_supports_op() {
     return ok;
 }
 
+// verifies ggml_metal_rel_bias_match scans past an unrelated REL_ATTN node in multi-branch graphs
+static bool check_rel_bias_multibranch_elide() {
+    constexpr int64_t D = 64, H = 4, H_kv = 2, n_kv = 64, n_r = 4, n_bins = 8;
+    ggml_context * ctx = graph_ctx();
+
+    auto make_branch = [&](ggml_tensor ** out_pad, ggml_tensor ** out_sub, ggml_tensor ** out_fa) {
+        ggml_tensor * w   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_r, n_bins);
+        ggml_tensor * pd  = ggml_pad_ext(ctx, w, 0, 0, 0, 1, 0, 0, 0, 0);
+        ggml_tensor * r   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_r, H);
+        ggml_tensor * bm  = ggml_mul_mat(ctx, pd, r);
+        ggml_tensor * sv  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, H);
+        ggml_tensor * sub = ggml_sub(ctx, bm, sv);
+
+        ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, 1, H, 1);
+        ggml_tensor * k    = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, n_kv, H_kv, 1);
+        ggml_tensor * v    = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, n_kv, H_kv, 1);
+        ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, 1, 1, 1);
+        ggml_tensor * sk   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor * pos  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, 1);
+        ggml_tensor * fa   = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f, 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_sinks(fa, sk);
+        ggml_flash_attn_ext_set_bias(fa, sub, pos);
+
+        *out_pad = pd;
+        *out_sub = sub;
+        *out_fa  = fa;
+    };
+
+    ggml_tensor * pad_a = nullptr, * sub_a = nullptr, * fa_a = nullptr;
+    ggml_tensor * pad_b = nullptr, * sub_b = nullptr, * fa_b = nullptr;
+    make_branch(&pad_a, &sub_a, &fa_a);
+    make_branch(&pad_b, &sub_b, &fa_b);
+
+    // build explicit topological order: (pad_a, bm_a, sub_a, pad_b, bm_b, sub_b, fa_a, fa_b)
+    // using ggml_build_forward_expand so visited_hash_set and use_counts are populated.
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 64, false);
+    ggml_build_forward_expand(gf, sub_a);
+    ggml_build_forward_expand(gf, sub_b);
+    ggml_build_forward_expand(gf, fa_a);
+    ggml_build_forward_expand(gf, fa_b);
+
+    int idx_a = -1, idx_b = -1;
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        if (gf->nodes[i] == pad_a) { idx_a = i; }
+        if (gf->nodes[i] == pad_b) { idx_b = i; }
+    }
+    const ggml_metal_fusion_mode mode = GGML_METAL_FUSION_STRUCTURAL;
+    const bool match_a = idx_a >= 0 && ggml_metal_rel_bias_match(gf, idx_a, mode);
+    const bool match_b = idx_b >= 0 && ggml_metal_rel_bias_match(gf, idx_b, mode);
+    ggml_free(ctx);
+
+    const bool ok = match_a && match_b;
+    std::printf("rel_bias multi-branch elide: match_a=%d match_b=%d (expected 1, 1): %s\n",
+                match_a, match_b, ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int main() {
     const std::vector<device_case> devices = {
         { "native simdgroup matrices",       true,  true },
         { "probed or no simdgroup matrices", false, true },
     };
     const int failures = run_pack_cases(devices) + (check_chained_pack_reader() ? 0 : 1) + run_row_independent_pack_cases() +
-        (check_encoder_skips_weight_residual() ? 0 : 1) + (check_flash_attn_rel_bias_supports_op() ? 0 : 1);
+        (check_encoder_skips_weight_residual() ? 0 : 1) + (check_flash_attn_rel_bias_supports_op() ? 0 : 1) +
+        (check_rel_bias_multibranch_elide() ? 0 : 1);
 
     return failures == 0 ? 0 : 1;
 }
