@@ -1676,6 +1676,7 @@ typedef struct {
     int32_t  has_io;
     int32_t  mapped;
     int32_t  gate_in;
+    int32_t  shared_xr;
     uint64_t nb_x1;
     uint64_t nb_x2;
     uint64_t nb_ids0;
@@ -1735,9 +1736,13 @@ typedef struct {
     float    rscale;
     float    rbias;
     int32_t  ew_s1;
+    int32_t  ew_s2;
+    int32_t  sv_idx;
     float    ss[4];
     float    sb[4];
 } ggml_metal_kargs_trellis_epi;
+
+#define GGML_METAL_MOE_REDUCE_MAX_EXPERTS 8
 
 typedef struct {
     int32_t  n;
