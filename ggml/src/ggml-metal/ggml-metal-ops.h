@@ -47,6 +47,14 @@ struct ggml_metal_device_props;
 bool ggml_metal_op_flash_attn_ext_supported(const struct ggml_tensor * op, const struct ggml_metal_device_props * props);
 size_t ggml_metal_op_flash_attn_ext_alloc_size(const struct ggml_tensor * op);
 
+enum { GGML_METAL_REL_ATTN_FA_CHUNK = 256 };
+struct ggml_metal_rel_attn_fa_layout {
+    int chunks;
+    size_t partial_offset;
+};
+bool ggml_metal_op_flash_attn_ext_rel_attn_layout(const struct ggml_tensor * op,
+                                               struct ggml_metal_rel_attn_fa_layout * layout);
+
 size_t ggml_metal_op_argmax_extra(const struct ggml_tensor * op);
 
 // return true if the top-k op uses the radix path
