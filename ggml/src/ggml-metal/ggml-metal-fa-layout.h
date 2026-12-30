@@ -43,6 +43,7 @@ inline bool append_extent(size_t last_index, size_t stride, size_t & extent) {
 }
 
 struct storage {
+    const ggml_tensor * root;
     size_t origin;
     size_t extent;
     size_t backing;
@@ -93,8 +94,29 @@ inline bool tensor_storage(const ggml_tensor * tensor, storage & layout) {
     if (tensor->view_offs != 0) {
         return false;
     }
+    layout.root = tensor;
     return tensor_extent(tensor, layout.backing) && layout.origin <= layout.backing &&
            layout.extent <= layout.backing - layout.origin;
+}
+
+inline bool v_is_prefix_of_k(const ggml_tensor * k, const storage & kl,
+                             const ggml_tensor * v, const storage & vl,
+                             bool has_rows) {
+    if (!k || !v || !kl.root || kl.root != vl.root || kl.origin != vl.origin ||
+        k->type != v->type || k->nb[0] != v->nb[0] || v->ne[0] > k->ne[0] ||
+        size_t(v->ne[0]) % ggml_blck_size(v->type) != 0) {
+        return false;
+    }
+    if (k->ne[1] != v->ne[1] || (k->ne[1] > 1 && k->nb[1] != v->nb[1])) {
+        return false;
+    }
+    if (k->ne[2] != v->ne[2] || (k->ne[2] > 1 && k->nb[2] != v->nb[2])) {
+        return false;
+    }
+    if (!has_rows && (k->ne[3] != v->ne[3] || (k->ne[3] > 1 && k->nb[3] != v->nb[3]))) {
+        return false;
+    }
+    return true;
 }
 
 inline bool aligned(const ggml_tensor * tensor, const storage & layout, size_t alignment) {

@@ -331,9 +331,25 @@ static bool check_flash_attn_support() {
         ok = ok && !ggml_metal_op_flash_attn_ext_supported(ggml_flash_attn_ext(ctx, sq, k_small, v_small, nullptr, 1.0f, 0.0f, 0.0f), &props) &&
                     ggml_metal_op_flash_attn_ext_supported(ggml_flash_attn_ext(ctx, sq, sk, sv, nullptr, 1.0f, 0.0f, 0.0f), &props);
     }
+
+    // Check V-prefix storage reuse: true prefix reuses K, suffix and stride views allocate separate V.
+    auto * pq = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 192, 24, 1, 1);
+    auto * pk = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 192, 64, 1, 1);
+    auto * pm = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 64, 24, 1, 1);
+    auto * pr = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 64, 1);
+    auto * v_prefix = ggml_view_2d(ctx, pk, 128, 64, pk->nb[1], 0);
+    auto * v_suffix = ggml_view_2d(ctx, pk, 128, 64, pk->nb[1], 64*sizeof(ggml_fp16_t));
+    auto * v_stride = ggml_view_2d(ctx, pk, 128, 64, 128*sizeof(ggml_fp16_t), 0);
+    auto * op_prefix = ggml_flash_attn_ext_rows(ctx, pq, pk, v_prefix, pm, pr, 1.0f, 0.0f, 0.0f);
+    auto * op_suffix = ggml_flash_attn_ext_rows(ctx, pq, pk, v_suffix, pm, pr, 1.0f, 0.0f, 0.0f);
+    auto * op_stride = ggml_flash_attn_ext_rows(ctx, pq, pk, v_stride, pm, pr, 1.0f, 0.0f, 0.0f);
+    const size_t sz_prefix = ggml_metal_op_flash_attn_ext_alloc_size(op_prefix);
+    const size_t sz_suffix = ggml_metal_op_flash_attn_ext_alloc_size(op_suffix);
+    const size_t sz_stride = ggml_metal_op_flash_attn_ext_alloc_size(op_stride);
+    const bool reuse_ok = (sz_prefix < sz_suffix) && (sz_suffix == sz_stride);
     ggml_free(ctx);
-    std::printf("flash attention support contract: %s\n", ok ? "OK" : "FAIL");
-    return ok;
+    std::printf("flash attention support contract: %s\n", (ok && reuse_ok) ? "OK" : "FAIL");
+    return ok && reuse_ok;
 }
 
 int main() {
