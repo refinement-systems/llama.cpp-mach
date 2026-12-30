@@ -3849,18 +3849,6 @@ static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) 
     return n_kv_max;
 }
 
-// in some models (e.g. MLA-based), V is a view of K (the first ne20 elements of each K row);
-// the dequantized V is then a view of the dequantized K and does not need its own dequant or scratch
-// - ref: https://github.com/ggml-org/llama.cpp/pull/13435
-static bool ggml_metal_op_flash_attn_ext_v_is_view_of_k(const ggml_tensor * op) {
-    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
-
-    const ggml_tensor * K = op->src[1];
-    const ggml_tensor * V = op->src[2];
-
-    return V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
-}
-
 // the type of the K/V buffer that the flash attention kernels read
 static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
@@ -4009,7 +3997,7 @@ static ggml_metal_fa_plan ggml_metal_fa_layout(const ggml_tensor * op) {
     plan.vec = plan.n_sparse || ggml_metal_op_flash_attn_ext_use_vec(op);
     plan.gather = rows && !plan.vec;
     plan.convert = ggml_metal_op_flash_attn_ext_dequant_kv(op);
-    plan.reuse_k = ggml_metal_op_flash_attn_ext_v_is_view_of_k(op);
+    plan.reuse_k = v_is_prefix_of_k(k, layout[2], v, layout[3], rows != nullptr);
     plan.kv_type = ggml_metal_op_flash_attn_ext_kv_type(op);
 
     float max_bias;
