@@ -208,7 +208,7 @@ kernel void kernel_flash_attn_ext_vec(
         // with kv_rows, the loop below runs over the mask columns (args.ne11) and the K/V cache rows
         // are read indirectly through the list. negative entries are padding, their mask is -INF
         device const int * rows_list = FC_flash_attn_ext_vec_has_rows ?
-            (device const int *) idx + (int64_t)(iq3%args.ne33)*args.ne11 : nullptr;
+            (device const int *) idx + (int64_t)iq3*args.ne11 : nullptr;
 
         float slope = 1.0f;
 

@@ -11901,6 +11901,84 @@ struct test_flash_attn_ext_partial_mask : test_flash_attn_ext {
     }
 };
 
+// Deterministic regression for per-head row-gather partitioning (width 72, 2 heads)
+// and vector row-list stream indexing under a stream-broadcast mask.
+struct test_flash_attn_ext_rows_head_partition : public test_case {
+    std::string vars() override { return "rows_head_partition=1,hs=72,nh=2,kv=64,nb=24"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 72, 24, 2, 1);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 72, 64, 2, 1);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 72, 64, 2, 1);
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 64, 24, 1, 1);
+        ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 64, 1);
+        ggml_set_name(q, "q"); ggml_set_name(k, "k"); ggml_set_name(v, "v");
+        ggml_set_name(m, "m"); ggml_set_name(r, "r");
+        ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f, 0.0f, 0.0f);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::vector<float> q(72*24*2, 0.0f), k(72*64*2, 0.0f), v(72*64*2, 1.0f);
+        for (int h = 0; h < 2; ++h) {
+            for (int qi = 0; qi < 24; ++qi) q[(h*24 + qi)*72 + 0] = 1.0f;
+            k[(h*64 + 1)*72 + 0] = 1.0f;
+            v[(h*64 + 0)*72 + 16] = 0.0f;
+            v[(h*64 + 1)*72 + 16] = 1.0f;
+        }
+        std::vector<ggml_fp16_t> kh(k.size()), vh(v.size()), mh(64*24, ggml_fp32_to_fp16(-INFINITY));
+        ggml_fp32_to_fp16_row(k.data(), kh.data(), k.size());
+        ggml_fp32_to_fp16_row(v.data(), vh.data(), v.size());
+        for (int qi = 0; qi < 24; ++qi) {
+            mh[qi*64 + 0] = ggml_fp32_to_fp16(0.0f);
+            mh[qi*64 + 1] = ggml_fp32_to_fp16(0.0f);
+        }
+        std::vector<int32_t> rows(64);
+        for (int i = 0; i < 64; ++i) rows[i] = i;
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "q"), q.data(), 0, q.size()*sizeof(float));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "k"), kh.data(), 0, kh.size()*sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "v"), vh.data(), 0, vh.size()*sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "m"), mh.data(), 0, mh.size()*sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "r"), rows.data(), 0, rows.size()*sizeof(int32_t));
+    }
+};
+
+struct test_flash_attn_ext_rows_stream_bcast_mask : public test_case {
+    std::string vars() override { return "rows_stream_bcast_mask=1,hs=128,kv=64,nb=4,streams=2"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 4, 1, 2);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, 64, 1, 1);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, 64, 1, 1);
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 64, 4, 1, 1);
+        ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 64, 2);
+        ggml_set_name(q, "q"); ggml_set_name(k, "k"); ggml_set_name(v, "v");
+        ggml_set_name(m, "m"); ggml_set_name(r, "r");
+        ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f, 0.0f, 0.0f);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::vector<float> q(128*4*2, 0.0f), k(128*64, 0.0f), v(128*64, 0.0f);
+        std::fill_n(v.data() + 128, 128, 1.0f);
+        std::vector<ggml_fp16_t> kh(k.size()), vh(v.size()), mh(64*4, ggml_fp32_to_fp16(-INFINITY));
+        ggml_fp32_to_fp16_row(k.data(), kh.data(), k.size());
+        ggml_fp32_to_fp16_row(v.data(), vh.data(), v.size());
+        for (int qi = 0; qi < 4; ++qi) mh[qi*64 + 0] = ggml_fp32_to_fp16(0.0f);
+        std::vector<int32_t> rows(128, 0);
+        std::fill_n(rows.data() + 64, 64, 1);
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "q"), q.data(), 0, q.size()*sizeof(float));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "k"), kh.data(), 0, kh.size()*sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "v"), vh.data(), 0, vh.size()*sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "m"), mh.data(), 0, mh.size()*sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "r"), rows.data(), 0, rows.size()*sizeof(int32_t));
+    }
+};
+
 // large Q values, so the online softmax has to rescale the partial results
 struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     static constexpr int q_range = 20;
@@ -17743,6 +17821,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     test_cases.emplace_back(new test_flash_attn_ext_partial_mask());
+    test_cases.emplace_back(new test_flash_attn_ext_rows_head_partition());
+    test_cases.emplace_back(new test_flash_attn_ext_rows_stream_bcast_mask());
 
     // KV-head counts that do not divide the device count
     for (int hs : { 128, 256, 512, }) {
