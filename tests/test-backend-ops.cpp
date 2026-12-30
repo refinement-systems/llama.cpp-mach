@@ -12024,6 +12024,64 @@ struct test_flash_attn_ext_v_suffix_view : public test_case {
     }
 };
 
+// Deterministic regressions for C4: finite -65504 vs exclusion, ALiBi padding,
+// negative max_bias alignment with CPU, odd packed F16 mask, and empty+sink zero output.
+struct test_flash_attn_ext_score_exclusion : public test_case {
+    const int64_t kv;
+    const int64_t nb;
+    const float mask_val;
+    const float max_bias;
+    const bool use_sink;
+
+    test_flash_attn_ext_score_exclusion(int64_t kv, int64_t nb, float mask_val, float max_bias, bool use_sink = false)
+        : kv(kv), nb(nb), mask_val(mask_val), max_bias(max_bias), use_sink(use_sink) {}
+
+    std::string vars() override {
+        return "score_exclusion=1,kv=" + std::to_string(kv) + ",nb=" + std::to_string(nb) +
+               ",mask_val=" + std::to_string(mask_val) + ",max_bias=" + std::to_string(max_bias) +
+               ",sink=" + std::to_string(use_sink ? 1 : 0);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, nb, 1, 1);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, kv, 1, 1);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, kv, 1, 1);
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, 1);
+        ggml_tensor * s = use_sink ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1) : nullptr;
+        ggml_set_name(q, "q"); ggml_set_name(k, "k"); ggml_set_name(v, "v"); ggml_set_name(m, "m");
+        if (s) ggml_set_name(s, "s");
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f, max_bias, 0.0f);
+        if (s) ggml_flash_attn_ext_set_sinks(out, s);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::vector<float> q(128*nb, 0.0f), k(128*kv, 0.0f), v(128*kv, 1.0f);
+        if (max_bias < 0.0f && kv >= 2) {
+            std::fill_n(v.data(), 128, 0.0f);
+        }
+        std::vector<ggml_fp16_t> kh(k.size()), vh(v.size()), mh(kv*nb, ggml_fp32_to_fp16(mask_val));
+        if (max_bias < 0.0f && kv >= 2) {
+            for (int qi = 0; qi < nb; ++qi) {
+                mh[qi*kv + 0] = ggml_fp32_to_fp16(0.0f);
+                mh[qi*kv + 1] = ggml_fp32_to_fp16(-1.0f);
+            }
+        }
+        ggml_fp32_to_fp16_row(k.data(), kh.data(), k.size());
+        ggml_fp32_to_fp16_row(v.data(), vh.data(), v.size());
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "q"), q.data(), 0, q.size()*sizeof(float));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "k"), kh.data(), 0, kh.size()*sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "v"), vh.data(), 0, vh.size()*sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "m"), mh.data(), 0, mh.size()*sizeof(ggml_fp16_t));
+        if (use_sink) {
+            float sv = 0.0f;
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "s"), &sv, 0, sizeof(float));
+        }
+    }
+};
+
 // large Q values, so the online softmax has to rescale the partial results
 struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     static constexpr int q_range = 20;
@@ -17871,6 +17929,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_v_suffix_view(GGML_TYPE_F16, 24, true));
     test_cases.emplace_back(new test_flash_attn_ext_v_suffix_view(GGML_TYPE_Q8_0, 32, false));
     test_cases.emplace_back(new test_flash_attn_ext_v_suffix_view(GGML_TYPE_Q8_0, 32, true));
+    test_cases.emplace_back(new test_flash_attn_ext_score_exclusion(1,  1,  0.0f,     16.0f));
+    test_cases.emplace_back(new test_flash_attn_ext_score_exclusion(65, 24, 0.0f,     16.0f));
+    test_cases.emplace_back(new test_flash_attn_ext_score_exclusion(64, 24, -65504.0f, 0.0f));
+    test_cases.emplace_back(new test_flash_attn_ext_score_exclusion(2,  24, 0.0f,     -1.0f));
+    test_cases.emplace_back(new test_flash_attn_ext_score_exclusion(65, 24, -INFINITY, 0.0f, true));
 
     // KV-head counts that do not divide the device count
     for (int hs : { 128, 256, 512, }) {

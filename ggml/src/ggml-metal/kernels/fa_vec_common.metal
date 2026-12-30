@@ -184,9 +184,11 @@ kernel void kernel_flash_attn_ext_vec(
     {
         float S[Q];
         float M[Q];
+        bool  has_valid[Q];
         FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
             S[qq] = 0.0f;
-            M[qq] = -FLT_MAX/2;
+            M[qq] = -FLT_MAX;
+            has_valid[qq] = false;
         }
 
         // thread indices inside the simdgroup
@@ -254,7 +256,7 @@ kernel void kernel_flash_attn_ext_vec(
                 if (!FC_flash_attn_ext_vec_has_mask) {
                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                         if (ic + tiisg >= args.ne11) {
-                            sm[qq*C + tiisg] = -MAXHALF;
+                            sm[qq*C + tiisg] = fa_mask_excluded_half();
                         }
                     }
                 } else {
@@ -287,16 +289,17 @@ kernel void kernel_flash_attn_ext_vec(
                         if ((iq1*Q + qq) < args.ne01 && i11 >= 0) {
                             sm[qq*C + tiisg] = pm[qq][i11];
                         } else {
-                            sm[qq*C + tiisg] = -MAXHALF;
+                            sm[qq*C + tiisg] = fa_mask_excluded_half();
                         }
                     }
                 } else if (FC_flash_attn_ext_vec_has_rows) {
                     // the mask is compact: column ic maps to cache row spidx[tiisg]
+                    const bool row_ok = use_pad || spidx[tiisg] >= 0;
                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
-                        if ((iq1*Q + qq) < args.ne01) {
+                        if ((iq1*Q + qq) < args.ne01 && row_ok) {
                             sm[qq*C + tiisg] = pm[qq][ic + tiisg];
                         } else {
-                            sm[qq*C + tiisg] = -MAXHALF;
+                            sm[qq*C + tiisg] = fa_mask_excluded_half();
                         }
                     }
                 } else {
@@ -304,27 +307,27 @@ kernel void kernel_flash_attn_ext_vec(
                         if ((iq1*Q + qq) < args.ne01) {
                             sm[qq*C + tiisg] = pm[qq][ic + tiisg];
                         } else {
-                            sm[qq*C + tiisg] = -MAXHALF;
+                            sm[qq*C + tiisg] = fa_mask_excluded_half();
                         }
                     }
                 }
             } else {
                 FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                     if ((iq1*Q + qq) >= args.ne01) {
-                        sm[qq*C + tiisg] = -MAXHALF;
+                        sm[qq*C + tiisg] = fa_mask_excluded_half();
                     }
                 }
             }
 
             // skip -INF mask
             {
-                bool any_finite = false;
+                bool any_valid = false;
                 FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
-                    if (simd_max(sm[qq*C + tiisg]) > -MAXHALF) {
-                        any_finite = true;
+                    if (simd_any(!fa_mask_is_excluded(sm[qq*C + tiisg]))) {
+                        any_valid = true;
                     }
                 }
-                if (!any_finite) {
+                if (!any_valid) {
                     continue;
                 }
             }
@@ -431,10 +434,13 @@ kernel void kernel_flash_attn_ext_vec(
                 }
 
                 FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
-                    if (FC_flash_attn_ext_vec_has_mask &&
+                    const half mv = sm[qq*C + NE*tx + ty];
+                    if (fa_mask_is_excluded(mv)) {
+                        ss[qq*C + NE*tx + ty] = 0.0f;
+                    } else if (FC_flash_attn_ext_vec_has_mask &&
                        !FC_flash_attn_ext_vec_has_scap &&
                        !FC_flash_attn_ext_vec_has_bias) {
-                        ss[qq*C + NE*tx + ty] = fma(mqk[qq][tx], args.scale, (qk_t) sm[qq*C + NE*tx + ty]);
+                        ss[qq*C + NE*tx + ty] = fma(mqk[qq][tx], args.scale, (qk_t) mv);
                     } else {
                         mqk[qq][tx] *= args.scale;
 
@@ -443,9 +449,9 @@ kernel void kernel_flash_attn_ext_vec(
                         }
 
                         if (FC_flash_attn_ext_vec_has_bias) {
-                            mqk[qq][tx] += (qk_t) sm[qq*C + NE*tx + ty]*slope;
+                            mqk[qq][tx] += (qk_t) mv*slope;
                         } else {
-                            mqk[qq][tx] += (qk_t) sm[qq*C + NE*tx + ty];
+                            mqk[qq][tx] += (qk_t) mv;
                         }
 
                         ss[qq*C + NE*tx + ty] = mqk[qq][tx];
@@ -458,14 +464,22 @@ kernel void kernel_flash_attn_ext_vec(
             // online softmax
             {
                 FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
-                    const float m = M[qq];
-                    const float s = ss[qq*C + tiisg];
+                    const bool valid = !fa_mask_is_excluded(sm[qq*C + tiisg]);
+                    if (!simd_any(valid)) {
+                        ss[qq*C + tiisg] = 0.0f;
+                        continue;
+                    }
 
-                    M[qq] = simd_max(max(M[qq], s));
+                    const float m_old  = M[qq];
+                    const float s      = ss[qq*C + tiisg];
+                    const float m_tile = simd_max(valid ? s : -FLT_MAX);
+                    const float m_new  = has_valid[qq] ? max(m_old, m_tile) : m_tile;
 
-                    const float ms = exp(m - M[qq]);
-                    const float vs = exp(s - M[qq]);
+                    const float ms = has_valid[qq] ? exp(m_old - m_new) : 0.0f;
+                    const float vs = valid ? exp(s - m_new) : 0.0f;
 
+                    M[qq] = m_new;
+                    has_valid[qq] = true;
                     S[qq] = S[qq]*ms + simd_sum(vs);
 
                     // the P matrix from the paper (Q rows, C columns)
@@ -605,20 +619,26 @@ kernel void kernel_flash_attn_ext_vec(
 
         if (FC_flash_attn_ext_vec_has_sinks && sgitg == 0 && iwg == 0) {
             FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
-                const float m = M[qq];
-                const float s = tiisg == 0 ? ((device const float *) sinks)[iq2] : -FLT_MAX/2;
+                const float s = ((device const float *) sinks)[iq2];
+                if (has_valid[qq]) {
+                    const float m_old = M[qq];
+                    const float m_new = max(m_old, s);
+                    const float ms    = exp(m_old - m_new);
 
-                M[qq] = simd_max(max(M[qq], s));
+                    M[qq] = m_new;
+                    S[qq] = S[qq]*ms + exp(s - m_new);
 
-                const float ms = exp(m - M[qq]);
-                const float vs = exp(s - M[qq]);
-
-                S[qq] = S[qq]*ms + simd_sum(vs);
-
-                if ((DV4/NL % NW == 0) || ty == 0) {
-                    FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
-                        so4[qq*DV4 + ii*NL] *= ms;
+                    if ((DV4/NL % NW == 0) || ty == 0) {
+                        FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
+                            so4[qq*DV4 + ii*NL] *= ms;
+                        }
                     }
+                } else {
+                    // Preserve sink contribution in the denominator across workgroups;
+                    // if all workgroups have no live keys, so4 stays 0 and output is 0.
+                    M[qq] = s;
+                    S[qq] = 1.0f;
+                    has_valid[qq] = true;
                 }
             }
         }
@@ -646,12 +666,26 @@ kernel void kernel_flash_attn_ext_vec(
                 const float M0 = ss[                2*qq + 1];
                 const float M1 = ss[r*(SH/2) +      2*qq + 1];
 
-                const float Mx  = max(M0, M1);
+                float Mx, ms0, ms1;
+                if (S0 == 0.0f && S1 == 0.0f) {
+                    Mx  = -FLT_MAX;
+                    ms0 = 0.0f;
+                    ms1 = 0.0f;
+                } else if (S0 == 0.0f) {
+                    Mx  = M1;
+                    ms0 = 0.0f;
+                    ms1 = 1.0f;
+                } else if (S1 == 0.0f) {
+                    Mx  = M0;
+                    ms0 = 1.0f;
+                    ms1 = 0.0f;
+                } else {
+                    Mx  = max(M0, M1);
+                    ms0 = exp(M0 - Mx);
+                    ms1 = exp(M1 - Mx);
+                }
 
-                const float ms0 = exp(M0 - Mx);
-                const float ms1 = exp(M1 - Mx);
-
-                const float Sx  = S0*ms0 + S1*ms1;
+                const float Sx = S0*ms0 + S1*ms1;
 
                 if (tiisg == 0) {
                     ss[2*qq + 0] = Sx;
