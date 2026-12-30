@@ -77,14 +77,16 @@ kernel void kernel_flash_attn_ext_rows(
     // note: the K/V cache is shared by all streams (ne13 = ne23 = 1), the row list selects the rows
     // each thread copies up to 4 T4 values (32 bytes) to keep the memory transactions large
 
-    // K: all heads of this row
+    // K: all heads of this row, partitioned per head so non-multiple-of-16 head sizes
+    // do not skip trailing vectors at head boundaries
     {
         const int64_t per_head = args.ne10/4;
+        const int64_t groups_per_head = (per_head + 3)/4;
 
-        for (int64_t i = 4*tiitg; i < args.ne_12_2*per_head; i += 4*ntg.x) {
-            const int64_t i2 = i/per_head;
-            const int64_t i0 = i%per_head;
-            const int      n  = (int) min((int64_t) 4, per_head - i0);
+        for (int64_t g = tiitg; g < args.ne_12_2*groups_per_head; g += ntg.x) {
+            const int64_t i2 = g/groups_per_head;
+            const int64_t i0 = (g%groups_per_head)*4;
+            const int      n = (int) min((int64_t) 4, per_head - i0);
 
             device T4 * dst4 = k_dst + (i2*args.ne11 + i1)*per_head + i0;
 
@@ -101,14 +103,15 @@ kernel void kernel_flash_attn_ext_rows(
         }
     }
 
-    // V: all heads of this row
+    // V: all heads of this row (elided when args.ne20 == 0)
     {
         const int64_t per_head = args.ne20/4;
+        const int64_t groups_per_head = (per_head + 3)/4;
 
-        for (int64_t i = 4*tiitg; i < args.ne_12_2*per_head; i += 4*ntg.x) {
-            const int64_t i2 = i/per_head;
-            const int64_t i0 = i%per_head;
-            const int      n  = (int) min((int64_t) 4, per_head - i0);
+        for (int64_t g = tiitg; g < args.ne_12_2*groups_per_head; g += ntg.x) {
+            const int64_t i2 = g/groups_per_head;
+            const int64_t i0 = (g%groups_per_head)*4;
+            const int      n = (int) min((int64_t) 4, per_head - i0);
 
             device T4 * dst4 = v_dst + (i2*args.ne11 + i1)*per_head + i0;
 
