@@ -351,13 +351,97 @@ static bool check_flash_attn_support() {
     return ok && reuse_ok;
 }
 
+static bool check_indexed_flash_attn_support() {
+    auto props = device_props(true);
+    props.max_buffer_size = SIZE_MAX;
+    props.max_theadgroup_memory_size = 32768;
+    props.gpu_family = 9;
+    auto * ctx = ggml_init({ 128*ggml_tensor_overhead(), nullptr, true });
+    constexpr int cols = 64, nq = 24, heads = 64, bins = 17;
+    auto * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, nq, heads);
+    auto * k = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128, cols);
+    auto * v = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128, cols);
+    auto * mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, cols, nq);
+    auto * op = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f, 0.0f, 0.0f);
+    auto * table_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (bins + 1)*heads*nq + 1);
+    auto * index_base = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (cols + 1)*nq + 1);
+    auto table_view = [&](size_t offset, int width = bins) {
+        return ggml_view_3d(ctx, table_base, bins, heads, nq, 4*width, 4*width*heads, offset);
+    };
+    auto index_view = [&](size_t offset, int width = cols) {
+        return ggml_view_2d(ctx, index_base, cols, nq, 4*width, offset);
+    };
+    auto * table = table_view(0);
+    auto * index = index_view(0);
+    ggml_flash_attn_ext_set_bias(op, table, index);
+
+    bool ok = true;
+    const auto expect = [&](const char * name, bool expected) {
+        const bool actual = ggml_metal_op_flash_attn_ext_supported(op, &props);
+        if (actual != expected) {
+            std::printf("indexed flash attention %s: support %d (expected %d)\n", name, actual, expected);
+            ok = false;
+        }
+    };
+    for (bool has_tensor : {false, true}) {
+        props.has_tensor = has_tensor;
+        for (size_t offset : {0, 1, 2, 4}) {
+            op->src[6] = table_view(offset);
+            expect("table offset", offset % 4 == 0);
+            op->src[6] = table;
+            op->src[7] = index_view(offset);
+            expect("index offset", offset % 4 == 0);
+            op->src[7] = index;
+        }
+
+        op->src[6] = table_view(0, bins + 1);
+        expect("strided table", false);
+        op->src[6] = table;
+        op->src[7] = index_view(0, cols + 1);
+        expect("strided index", false);
+        op->src[7] = index;
+        table->ne[0] = 0;
+        expect("zero bins", false);
+        table->ne[0] = bins;
+        table->ne[1] = heads - 1;
+        expect("wrong table shape", false);
+        table->ne[1] = heads;
+        index->type = GGML_TYPE_F32;
+        expect("wrong index type", false);
+        index->type = GGML_TYPE_I32;
+        op->src[3] = nullptr;
+        expect("missing mask", false);
+        op->src[3] = mask;
+        op->src[7] = nullptr;
+        expect("dense bias", false);
+        op->src[7] = index;
+        op->src[6] = nullptr;
+        expect("orphan index", false);
+        op->src[6] = table;
+    }
+
+    // Only the classic tiled kernel fits. With tensor support advertised, the
+    // unindexed control selects tensor and declines, while indexed FA bypasses it.
+    props.max_theadgroup_memory_size = 16384;
+    expect("tensor bypass", true);
+    op->src[6] = op->src[7] = nullptr;
+    expect("tensor control", false);
+    props.has_tensor = false;
+    expect("classic control", true);
+
+    ggml_free(ctx);
+    std::printf("indexed flash attention support contract: %s\n", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int main() {
     const std::vector<device_case> devices = {
         { "native simdgroup matrices",       true,  true },
         { "probed or no simdgroup matrices", false, true },
     };
     const int failures = run_pack_cases(devices) + (check_chained_pack_reader() ? 0 : 1) + run_row_independent_pack_cases() +
-        (check_encoder_skips_weight_residual() ? 0 : 1) + (check_flash_attn_support() ? 0 : 1);
+        (check_encoder_skips_weight_residual() ? 0 : 1) + (check_flash_attn_support() ? 0 : 1) +
+        (check_indexed_flash_attn_support() ? 0 : 1);
 
     return failures == 0 ? 0 : 1;
 }

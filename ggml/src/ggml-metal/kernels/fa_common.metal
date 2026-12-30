@@ -2,7 +2,8 @@ constant bool FC_flash_attn_ext_has_mask  [[function_constant(FC_FLASH_ATTN_EXT 
 constant bool FC_flash_attn_ext_has_sinks [[function_constant(FC_FLASH_ATTN_EXT + 1)]];
 constant bool FC_flash_attn_ext_has_bias  [[function_constant(FC_FLASH_ATTN_EXT + 2)]];
 constant bool FC_flash_attn_ext_has_scap  [[function_constant(FC_FLASH_ATTN_EXT + 3)]];
-constant bool FC_flash_attn_ext_has_kvpad [[function_constant(FC_FLASH_ATTN_EXT + 4)]];
+constant bool FC_flash_attn_ext_has_kvpad    [[function_constant(FC_FLASH_ATTN_EXT + 4)]];
+constant bool FC_flash_attn_ext_has_rel_bias [[function_constant(FC_FLASH_ATTN_EXT + 5)]];
 
 constant bool FC_flash_attn_ext_bc_mask [[function_constant(FC_FLASH_ATTN_EXT + 10)]];
 
@@ -43,6 +44,8 @@ void kernel_flash_attn_ext_impl(
         device const char * pad,
         device const char * blk,
         device       char * dst,
+        device const char * rbias,
+        device const char * rbias_idxs,
         threadgroup  half * shmem_f16,
         uint3   tgpig,
         ushort  tiisg,
@@ -195,6 +198,7 @@ void kernel_flash_attn_ext_impl(
             if (ic >= args.ne11) {
                 break;
             }
+            const int ic_col = ic;
 
             // the last partial chunk uses the pad buffer as source
             if (FC_flash_attn_ext_has_kvpad && ic + C > args.ne11) {
@@ -423,7 +427,7 @@ void kernel_flash_attn_ext_impl(
             FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
                 const short j = jj*NSG + sgitg;
 
-                const half2 m2 = sm2[j*SH + tiisg];
+                const half2 m2 = blk_cur == 2 ? half2(0.0h) : sm2[j*SH + tiisg];
                 const bool v0 = (blk_cur == 2) || !fa_mask_is_excluded(m2[0]);
                 const bool v1 = (blk_cur == 2) || !fa_mask_is_excluded(m2[1]);
 
@@ -439,9 +443,27 @@ void kernel_flash_attn_ext_impl(
                     s2 = args.logit_softcap*precise::tanh(s2);
                 }
 
-                // mqk = mqk + slope*mask (valid lanes only; never multiply excluded lanes by slope)
-                if (blk_cur != 2) {
-                    const float2 mf = float2(v0 ? (float) m2[0] : 0.0f, v1 ? (float) m2[1] : 0.0f);
+                // mqk = mqk + slope*(mask + rbias)
+                if (blk_cur != 2 || FC_flash_attn_ext_has_rel_bias) {
+                    float2 mf = float2(v0 ? (float) m2[0] : 0.0f, v1 ? (float) m2[1] : 0.0f);
+                    if (FC_flash_attn_ext_has_rel_bias && (iq1 + j) < args.ne01) {
+                        const uint64_t q_tok = (uint64_t) iq3 * (uint64_t) args.ne01 + (uint64_t) (iq1 + j);
+                        device const float   * rb_row = (device const float   *) (rbias      + q_tok*args.nb62 + (uint64_t) iq2*args.nb61);
+                        device const int32_t * rb_idx = (device const int32_t *) (rbias_idxs + q_tok*args.nb71);
+                        const int c0 = ic_col + 2*tiisg;
+                        if (v0 && c0 < args.ne30) {
+                            const int32_t b0 = rb_idx[c0];
+                            if ((uint32_t) b0 < (uint32_t) args.n_bins) {
+                                mf[0] += rb_row[b0];
+                            }
+                        }
+                        if (v1 && c0 + 1 < args.ne30) {
+                            const int32_t b1 = rb_idx[c0 + 1];
+                            if ((uint32_t) b1 < (uint32_t) args.n_bins) {
+                                mf[1] += rb_row[b1];
+                            }
+                        }
+                    }
                     if (FC_flash_attn_ext_has_bias) {
                         s2 += mf*slope;
                     } else {
@@ -705,12 +727,14 @@ kernel void kernel_flash_attn_ext(
         device const char * pad,
         device const char * blk,
         device       char * dst,
+        device const char * rbias,
+        device const char * rbias_idxs,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
 #define FWD_TMPL q_t, k_t, v_t, qk_t, s_t, o_t, kd4x4_t, nl_k, deq_k, vd4x4_t, nl_v, deq_v, DK, DV, Q, C
-#define FWD_ARGS args, q, k, v, mask, sinks, pad, blk, dst, shmem_f16, tgpig, tiisg, sgitg
+#define FWD_ARGS args, q, k, v, mask, sinks, pad, blk, dst, rbias, rbias_idxs, shmem_f16, tgpig, tiisg, sgitg
     switch (FC_flash_attn_ext_nsg) {
       // note: disabled cases to reduce library load time
       //case 1: kernel_flash_attn_ext_impl<FWD_TMPL, 1>(FWD_ARGS); break;

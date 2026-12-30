@@ -131,6 +131,22 @@ inline bool aligned(const ggml_tensor * tensor, const storage & layout, size_t a
     return true;
 }
 
+inline bool indexed_layout(const ggml_tensor * mask, const ggml_tensor * table, const ggml_tensor * indices,
+                           const storage & table_layout, const storage & index_layout,
+                           int64_t cols, int64_t nq, int64_t hq, int64_t sq) {
+    size_t queries;
+    if (!mask || !ggml_is_contiguous(mask) ||
+        mask->ne[0] != cols || mask->ne[1] != nq || mask->ne[2] != 1 || mask->ne[3] != sq ||
+        !product({size_t(nq), size_t(sq)}, queries) || queries > INT32_MAX) {
+        return false;
+    }
+    return table->ne[1] == hq && table->ne[2] == int64_t(queries) && table->ne[3] == 1 &&
+           indices->ne[0] == cols && indices->ne[1] == int64_t(queries) &&
+           indices->ne[2] == 1 && indices->ne[3] == 1 &&
+           ggml_is_contiguous(table) && ggml_is_contiguous(indices) &&
+           aligned(table, table_layout, 4) && aligned(indices, index_layout, 4);
+}
+
 inline bool check_shader_ceil(size_t x, size_t tile) {
     return x >= 1 && tile >= 1 && tile <= size_t(INT32_MAX) && x <= size_t(INT32_MAX) - tile;
 }
