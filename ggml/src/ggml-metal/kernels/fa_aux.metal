@@ -214,7 +214,7 @@ kernel void kernel_flash_attn_ext_pad(
 
                 for (int i = tiitg; i < C; i += ntg.x) {
                     if (i >= icp) {
-                        mask_dst[i] = -MAXHALF;
+                        mask_dst[i] = fa_mask_excluded_half();
                     } else {
                         mask_dst[i] = mask_src[i];
                     }
@@ -254,27 +254,30 @@ kernel void kernel_flash_attn_ext_blk(
 
     // detailed check of the elements of the block
     if ((C > NW || Q > 1) && res == 0) {
-        half mmin =  MAXHALF;
-        half mmax = -MAXHALF;
+        bool any_valid = false;
+        bool all_zero  = true;
 
         FOR_UNROLL (short j = 0; j < Q; ++j) {
             FOR_UNROLL (short ii = 0; ii < C/NW; ++ii) {
-                mmin = min(mmin, mask_src[ii*NW]);
-                mmax = max(mmax, mask_src[ii*NW]);
+                const half mv = mask_src[ii*NW];
+                if (fa_mask_is_excluded(mv)) {
+                    all_zero = false;
+                } else {
+                    any_valid = true;
+                    if (mv != (half) 0.0f) {
+                        all_zero = false;
+                    }
+                }
             }
 
             mask_src += args.nb31/2;
         }
 
-        mmin = simd_min(mmin);
-        mmax = simd_max(mmax);
+        any_valid = simd_any(any_valid);
+        all_zero  = simd_all(all_zero);
 
-        if (mmax > -MAXHALF) {
-            if (mmin == 0.0 && mmax == 0.0) {
-                res = 2;
-            } else {
-                res = 1;
-            }
+        if (any_valid) {
+            res = all_zero ? 2 : 1;
         }
     }
 
@@ -318,7 +321,7 @@ kernel void kernel_flash_attn_ext_vec_idx(
     int nloc = 0; // finite entries kept in registers
     int local[NLOCAL];
     for (int i = r0; i < r1; ++i) {
-        if (isfinite((float) pm[i])) {
+        if (!fa_mask_is_excluded(pm[i])) {
             if (nloc < NLOCAL) {
                 local[nloc] = i;
                 nloc++;
@@ -371,7 +374,7 @@ kernel void kernel_flash_attn_ext_vec_idx(
     if (cnt > nloc && base + nloc < args.n_kv_max) {
         int j2 = 0;
         for (int i = r0; i < r1; ++i) {
-            if (isfinite((float) pm[i])) {
+            if (!fa_mask_is_excluded(pm[i])) {
                 if (j2 >= nloc) {
                     pidx[base + j2] = i;
                 }
@@ -412,8 +415,9 @@ kernel void kernel_flash_attn_ext_vec_reduce(
     float S = ss[rid*(2*NWG) + 2*iwg + 0];
     float M = ss[rid*(2*NWG) + 2*iwg + 1];
 
-    const float m  = simd_max(M);
-    const float ms = exp(M - m);
+    const bool valid = S > 0.0f;
+    const float m  = simd_max(valid ? M : -FLT_MAX);
+    const float ms = valid ? exp(M - m) : 0.0f;
 
     S = simd_sum(S*ms);
     S = S == 0.0f ? 0.0f : 1.0f/S;

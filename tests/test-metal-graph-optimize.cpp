@@ -293,11 +293,11 @@ static bool check_flash_attn_support() {
     };
 
     // D1 missing kernel vs neighbor, D2 F8 smem > 32768 vs 32768 neighbor,
-    // D3 nq=65535 vs 65536, odd packed mask stride vs 1-column partial pad, orphan index.
+    // D3 nq=65535 vs 65536, legal odd packed mask (safe scalar fallback), orphan index.
     const bool ok = !supports(320, 320, 24, 64) && supports(320, 256, 24, 64) &&
                     !supports(576, 512, 24, 64, GGML_TYPE_F8_E4M3) &&
                      supports(512, 512, 24, 64, GGML_TYPE_F8_E4M3) &&
-                    !supports(128, 128, 24, 65) && supports(32, 32, 65535, 1) &&
+                     supports(128, 128, 24, 65) && supports(32, 32, 65535, 1) &&
                     !supports(32, 32, 65536, 1) &&
                     !supports(128, 128, 24, 64, GGML_TYPE_F16, true);
     // Check V-prefix storage reuse: true prefix reuses K, suffix and stride views allocate separate V.

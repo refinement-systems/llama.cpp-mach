@@ -4002,7 +4002,7 @@ static ggml_metal_fa_plan ggml_metal_fa_layout(const ggml_tensor * op) {
 
     float max_bias;
     memcpy(&max_bias, op->op_params + 1, sizeof(max_bias));
-    if ((max_bias != 0.0f && hq > INT16_MAX) || (rows && sq > 32768)) {
+    if ((max_bias > 0.0f && hq > INT16_MAX) || (rows && sq > 32768)) {
         return {};
     }
 
@@ -4026,9 +4026,6 @@ static ggml_metal_fa_plan ggml_metal_fa_layout(const ggml_tensor * op) {
     size_t check;
     if ((mask && !plan.vec && !check_blk_grid(nq, cols, mh, ms, tile_q, tile)) ||
         (plan.vec && (!product({nq, hq, sq}, check) || check > INT32_MAX))) {
-        return {};
-    }
-    if (mask && !plan.vec && cols >= tile && !aligned(mask, layout[4], 4)) {
         return {};
     }
 
@@ -4311,7 +4308,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     const bool has_sinks = op->src[4] != NULL;
 
     GGML_ASSERT(!has_rows || has_mask);
-    const bool has_bias  = max_bias != 0.0f;
+    const bool has_bias  = max_bias > 0.0f;
     const bool has_scap  = logit_softcap != 0.0f;
 
     const uint32_t n_head      = op->src[0]->ne[2];
