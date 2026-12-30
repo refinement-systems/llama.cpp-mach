@@ -11886,6 +11886,21 @@ struct test_flash_attn_ext : public test_case {
     }
 };
 
+// A one-column packed mask takes the scalar pad copy and then reads aligned scratch.
+struct test_flash_attn_ext_partial_mask : test_flash_attn_ext {
+    test_flash_attn_ext_partial_mask() : test_flash_attn_ext(32, 32, 1, {1, 1}, 1, 24) {}
+
+    std::string vars() override { return test_flash_attn_ext::vars() + ",partial_mask=1"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (const char * name : {"q", "k", "m", "v"}) {
+            auto * t = ggml_get_tensor(ctx, name);
+            const float value = strcmp(name, "v") == 0 ? 1.0f : 0.0f;
+            init_tensor_uniform(t, value, value);
+        }
+    }
+};
+
 // large Q values, so the online softmax has to rescale the partial results
 struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     static constexpr int q_range = 20;
@@ -17726,6 +17741,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+
+    test_cases.emplace_back(new test_flash_attn_ext_partial_mask());
 
     // KV-head counts that do not divide the device count
     for (int hs : { 128, 256, 512, }) {
