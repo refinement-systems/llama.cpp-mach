@@ -7,6 +7,7 @@
 #include "ggml-metal-common.h"
 #include "ggml-metal-device.h"
 #include "ggml-metal-fusion.h"
+#include "ggml-metal-ops.h"
 
 #include <cstdio>
 #include <vector>
@@ -273,13 +274,75 @@ static bool check_chained_pack_reader() {
     return report_reader("reader of a chained MUL_MAT+ADD sum", packed, after);
 }
 
+static bool check_flash_attn_support() {
+    auto props = device_props(true);
+    props.max_buffer_size = SIZE_MAX;
+    props.max_theadgroup_memory_size = 32768;
+    props.gpu_family = 9;
+    auto * ctx = ggml_init({ 192*ggml_tensor_overhead(), nullptr, true });
+    const auto supports = [&](int dk, int dv, int nq, int cols, ggml_type kv = GGML_TYPE_F16,
+                              bool orphan_idx = false, bool with_rows = false) {
+        auto * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dk, nq, 1);
+        auto * k = ggml_new_tensor_3d(ctx, kv, dk, cols, 1);
+        auto * v = ggml_new_tensor_3d(ctx, kv, dv, cols, 1);
+        auto * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, cols, nq);
+        auto * r = with_rows ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, cols, 1) : nullptr;
+        auto * op = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f, 0.0f, 0.0f);
+        if (orphan_idx) {
+            op->src[7] = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, cols, nq);
+        }
+        return ggml_metal_op_flash_attn_ext_supported(op, &props);
+    };
+
+    // D1 missing kernel vs neighbor, D2 F8 smem > 32768 vs 32768 neighbor,
+    // D3 nq=65535 vs 65536, odd packed mask stride vs 1-column partial pad, orphan index,
+    // quantized kv_rows whitelist (Q4_K/Q6_K declined vs Q8_0 supported).
+    bool ok = !supports(320, 320, 24, 64) && supports(320, 256, 24, 64) &&
+              !supports(576, 512, 24, 64, GGML_TYPE_F8_E4M3) &&
+               supports(512, 512, 24, 64, GGML_TYPE_F8_E4M3) &&
+              !supports(128, 128, 24, 65) && supports(32, 32, 65535, 1) &&
+              !supports(32, 32, 65536, 1) &&
+              !supports(128, 128, 24, 64, GGML_TYPE_F16, true) &&
+              !supports(256, 256, 24, 64, GGML_TYPE_Q4_K, false, true) &&
+              !supports(256, 256, 24, 64, GGML_TYPE_Q6_K, false, true) &&
+               supports(256, 256, 24, 64, GGML_TYPE_Q8_0, false, true);
+
+    // Q4_1/Q5_1 blocks contain half2 (4-byte alignment); reject origin=2, accept origin=4.
+    for (ggml_type qt : { GGML_TYPE_Q4_1, GGML_TYPE_Q5_1 }) {
+        auto * qq = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 24, 1);
+        auto * kb = ggml_new_tensor_2d(ctx, qt, 128, 65);
+        auto * vb = ggml_new_tensor_2d(ctx, qt, 128, 65);
+        auto * mm = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 64, 24);
+        auto * k2 = ggml_view_2d(ctx, kb, 128, 64, kb->nb[1], 2);
+        auto * v2 = ggml_view_2d(ctx, vb, 128, 64, vb->nb[1], 2);
+        auto * k4 = ggml_view_2d(ctx, kb, 128, 64, kb->nb[1], 4);
+        auto * v4 = ggml_view_2d(ctx, vb, 128, 64, vb->nb[1], 4);
+        ok = ok && !ggml_metal_op_flash_attn_ext_supported(ggml_flash_attn_ext(ctx, qq, k2, v2, mm, 1.0f, 0.0f, 0.0f), &props) &&
+                    ggml_metal_op_flash_attn_ext_supported(ggml_flash_attn_ext(ctx, qq, k4, v4, mm, 1.0f, 0.0f, 0.0f), &props);
+    }
+
+    // Partial-tile pad copies nb[1] bytes per row; reject singleton nb[1] < row_bytes.
+    {
+        auto * sq = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 1, 1);
+        auto * sk = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128, 1);
+        auto * sv = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128, 1);
+        auto * k_small = ggml_view_2d(ctx, sk, 128, 1, 8, 0);
+        auto * v_small = ggml_view_2d(ctx, sv, 128, 1, 8, 0);
+        ok = ok && !ggml_metal_op_flash_attn_ext_supported(ggml_flash_attn_ext(ctx, sq, k_small, v_small, nullptr, 1.0f, 0.0f, 0.0f), &props) &&
+                    ggml_metal_op_flash_attn_ext_supported(ggml_flash_attn_ext(ctx, sq, sk, sv, nullptr, 1.0f, 0.0f, 0.0f), &props);
+    }
+    ggml_free(ctx);
+    std::printf("flash attention support contract: %s\n", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int main() {
     const std::vector<device_case> devices = {
         { "native simdgroup matrices",       true,  true },
         { "probed or no simdgroup matrices", false, true },
     };
     const int failures = run_pack_cases(devices) + (check_chained_pack_reader() ? 0 : 1) + run_row_independent_pack_cases() +
-        (check_encoder_skips_weight_residual() ? 0 : 1);
+        (check_encoder_skips_weight_residual() ? 0 : 1) + (check_flash_attn_support() ? 0 : 1);
 
     return failures == 0 ? 0 : 1;
 }
