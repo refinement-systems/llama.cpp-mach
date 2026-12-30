@@ -3740,7 +3740,7 @@ static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op);
 static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool has_tensor) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
-    if (!has_tensor || ggml_metal_op_flash_attn_ext_use_vec(op)) {
+    if (!has_tensor || ggml_metal_op_flash_attn_ext_use_vec(op) || ggml_flash_attn_ext_has_bias(op)) {
         return false;
     }
 
@@ -3938,18 +3938,21 @@ static ggml_metal_fa_plan ggml_metal_fa_layout(const ggml_tensor * op) {
     const auto * mask = op->src[3];
     const auto * sinks = op->src[4];
     const auto * rows = op->src[5];
+    const auto * bias = op->src[6];
+    const auto * bias_idxs = op->src[7];
 
-    if (!q || !k || !v || op->src[6] || op->src[7] ||
+    if (!q || !k || !v || (!bias != !bias_idxs) ||
         q->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
         k->type != v->type ||
         (mask && mask->type != GGML_TYPE_F16) ||
         (sinks && sinks->type != GGML_TYPE_F32) ||
-        (rows && rows->type != GGML_TYPE_I32)) {
+        (rows && rows->type != GGML_TYPE_I32) ||
+        (bias && (bias->type != GGML_TYPE_F32 || bias_idxs->type != GGML_TYPE_I32))) {
         return {};
     }
-    const ggml_tensor * operands[] = {op, q, k, v, mask, sinks, rows};
-    storage layout[7] = {};
-    for (size_t i = 0; i < 7; ++i) {
+    const ggml_tensor * operands[] = {op, q, k, v, mask, sinks, rows, bias, bias_idxs};
+    storage layout[9] = {};
+    for (size_t i = 0; i < 9; ++i) {
         if (const auto * t = operands[i]) {
             if (!tensor_storage(t, layout[i]) || layout[i].extent > INT64_MAX) {
                 return {};
@@ -3989,6 +3992,10 @@ static ggml_metal_fa_plan ggml_metal_fa_layout(const ggml_tensor * op) {
     if (rows && (!mask || sk != 1 || size_t(rows->ne[1]) != sq ||
                  rows->ne[2] != 1 || rows->ne[3] != 1 || !ggml_is_contiguous(rows) ||
                  !aligned(rows, layout[6], 4))) {
+        return {};
+    }
+
+    if (bias && !indexed_layout(mask, bias, bias_idxs, layout[7], layout[8], cols, nq, hq, sq)) {
         return {};
     }
 
@@ -4310,10 +4317,13 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         scale /= logit_softcap;
     }
 
-    const bool has_mask  = op->src[3] != NULL;
-    const bool has_sinks = op->src[4] != NULL;
+    const bool has_mask     = op->src[3] != NULL;
+    const bool has_sinks    = op->src[4] != NULL;
+    const bool has_rel_bias = ggml_flash_attn_ext_bias_is_indexed(op);
 
     GGML_ASSERT(!has_rows || has_mask);
+    GGML_ASSERT(!has_rel_bias || has_mask);
+    GGML_ASSERT(!ggml_flash_attn_ext_has_bias(op) || has_rel_bias);
     const bool has_bias  = max_bias > 0.0f;
     const bool has_scap  = logit_softcap != 0.0f;
 
@@ -4328,8 +4338,10 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
     ggml_metal_buffer_id bid_src1 = ggml_metal_get_buffer_id(op->src[1]);
     ggml_metal_buffer_id bid_src2 = ggml_metal_get_buffer_id(op->src[2]);
-    ggml_metal_buffer_id bid_src3 = has_mask  ? ggml_metal_get_buffer_id(op->src[3]) : bid_src0;
-    ggml_metal_buffer_id bid_src4 = has_sinks ? ggml_metal_get_buffer_id(op->src[4]) : bid_src0;
+    ggml_metal_buffer_id bid_src3 = has_mask     ? ggml_metal_get_buffer_id(op->src[3]) : bid_src0;
+    ggml_metal_buffer_id bid_src4 = has_sinks    ? ggml_metal_get_buffer_id(op->src[4]) : bid_src0;
+    ggml_metal_buffer_id bid_src6 = has_rel_bias ? ggml_metal_get_buffer_id(op->src[6]) : bid_src0;
+    ggml_metal_buffer_id bid_src7 = has_rel_bias ? ggml_metal_get_buffer_id(op->src[7]) : bid_src0;
 
     ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
 
@@ -4603,6 +4615,11 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.m1            =*/ m1,
             /*.n_head_log2   =*/ n_head_log2,
             /*.logit_softcap =*/ logit_softcap,
+            /*.ne30          =*/ 0,
+            /*.n_bins        =*/ 0,
+            /*.nb61          =*/ 0,
+            /*.nb62          =*/ 0,
+            /*.nb71          =*/ 0,
         };
 
         const size_t smem = plan.smem;
@@ -4749,9 +4766,14 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.m1            =*/ m1,
             /*.n_head_log2   =*/ n_head_log2,
             /*.logit_softcap =*/ logit_softcap,
+            /*.ne30          =*/ has_rel_bias ? ne30 : 0,
+            /*.n_bins        =*/ has_rel_bias ? (int32_t) op->src[6]->ne[0] : 0,
+            /*.nb61          =*/ has_rel_bias ? op->src[6]->nb[1] : 0,
+            /*.nb62          =*/ has_rel_bias ? op->src[6]->nb[2] : 0,
+            /*.nb71          =*/ has_rel_bias ? op->src[7]->nb[1] : 0,
         };
 
-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, nsg, kv_type, ns10, ns20);
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, has_rel_bias, nsg, kv_type, ns10, ns20);
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -4763,6 +4785,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_pad,  6);
         ggml_metal_encoder_set_buffer  (enc, bid_blk,  7);
         ggml_metal_encoder_set_buffer  (enc, bid_dst,  8);
+        ggml_metal_encoder_set_buffer  (enc, bid_src6, 9);
+        ggml_metal_encoder_set_buffer  (enc, bid_src7, 10);
 
         GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
 
@@ -4901,9 +4925,14 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.n_head_log2   =*/ n_head_log2,
             /*.logit_softcap =*/ logit_softcap,
             /*.n_kv_max_padded =*/ n_kv_max_padded,
+            /*.ne30          =*/ has_rel_bias ? ne30 : 0,
+            /*.n_bins        =*/ has_rel_bias ? (int32_t) op->src[6]->ne[0] : 0,
+            /*.nb61          =*/ has_rel_bias ? op->src[6]->nb[1] : 0,
+            /*.nb62          =*/ has_rel_bias ? op->src[6]->nb[2] : 0,
+            /*.nb71          =*/ has_rel_bias ? op->src[7]->nb[1] : 0,
         };
 
-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, nqptg, plan.ne, nsg, nwg, kv_type, ns10, ns20);
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, has_rel_bias, nqptg, plan.ne, nsg, nwg, kv_type, ns10, ns20);
 
         GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
 
@@ -4915,6 +4944,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_src3, 4);
         ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
         ggml_metal_encoder_set_buffer  (enc, use_sparse ? bid_idx : (has_rows ? ggml_metal_get_buffer_id(kv_rows) : bid_src0), 8);
+        ggml_metal_encoder_set_buffer  (enc, bid_src6, 9);
+        ggml_metal_encoder_set_buffer  (enc, bid_src7, 10);
 
         const size_t smem = plan.smem;
 
