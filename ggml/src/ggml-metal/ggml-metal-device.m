@@ -1,3 +1,4 @@
+#include "ggml-metal-ops.h"
 #import "ggml-metal-device.h"
 #import "ggml-metal-fusion.h"
 
@@ -2072,100 +2073,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_ROLL:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_FLASH_ATTN_EXT:
-            if (ggml_flash_attn_ext_has_bias(op)) {
-                return false;
-            }
-            // K/V row lists (ggml_flash_attn_ext_rows): one list of cache rows per q slice
-            if (op->src[5] != NULL) {
-                const struct ggml_tensor * kv_rows = op->src[5];
-
-                if (kv_rows->type != GGML_TYPE_I32 ||
-                    !ggml_is_contiguous(kv_rows) ||
-                    kv_rows->ne[2] != 1 || kv_rows->ne[3] != 1 ||
-                    kv_rows->ne[1] != op->src[0]->ne[3] ||
-                    !op->src[3] || op->src[1]->ne[3] != 1 || op->src[2]->ne[3] != 1) {
-                    return false;
-                }
-
-                // the non-vec kernels attend over a contiguous copy of the referenced rows:
-                // - F16/BF16/F8_E4M3 K/V is gathered directly in the K/V cache type
-                // - quantized K/V is first dequantized with kernel_flash_attn_ext_kv_*_f16
-                // - other types keep attending to the whole cache (dense mask)
-                switch (op->src[1]->type) {
-                    case GGML_TYPE_F16:
-                    case GGML_TYPE_F8_E4M3:
-                    case GGML_TYPE_Q4_0:
-                    case GGML_TYPE_Q4_1:
-                    case GGML_TYPE_Q5_0:
-                    case GGML_TYPE_Q5_1:
-                    case GGML_TYPE_Q8_0:
-                        break;
-                    case GGML_TYPE_BF16:
-                        if (!has_bfloat) {
-                            return false;
-                        }
-                        break;
-                    default:
-                        return false;
-                }
-
-                // the row gather copies 4 values at a time
-                if (op->src[2]->ne[0] % 4 != 0) {
-                    return false;
-                }
-            }
-            // for new head sizes, add checks here
-            if (op->src[0]->ne[0] != 32 &&
-                op->src[0]->ne[0] != 40 &&
-                op->src[0]->ne[0] != 48 &&
-                op->src[0]->ne[0] != 64 &&
-                op->src[0]->ne[0] != 72 &&
-                op->src[0]->ne[0] != 80 &&
-                op->src[0]->ne[0] != 96 &&
-                op->src[0]->ne[0] != 112 &&
-                op->src[0]->ne[0] != 128 &&
-                op->src[0]->ne[0] != 192 &&
-                op->src[0]->ne[0] != 256 &&
-                op->src[0]->ne[0] != 320 &&
-                op->src[0]->ne[0] != 512 &&
-                op->src[0]->ne[0] != 576) {
-                return false;
-            }
-            // the kernels exist for K == V and for these K > V pairs only
-            if (op->src[1]->ne[0] != op->src[2]->ne[0] &&
-                !(op->src[1]->ne[0] ==  96 && op->src[2]->ne[0] ==  64) &&
-                !(op->src[1]->ne[0] == 128 && op->src[2]->ne[0] ==  96) &&
-                !(op->src[1]->ne[0] == 192 && op->src[2]->ne[0] == 128) &&
-                !(op->src[1]->ne[0] == 320 && op->src[2]->ne[0] == 256) &&
-                !(op->src[1]->ne[0] == 576 && op->src[2]->ne[0] == 512)) {
-                return false;
-            }
-            if (op->src[1]->type != op->src[2]->type) {
-                return false;
-            }
-            switch (op->src[1]->type) {
-                case GGML_TYPE_F32:
-                case GGML_TYPE_F16:
-                case GGML_TYPE_Q8_0:
-                case GGML_TYPE_Q4_0:
-                case GGML_TYPE_Q4_1:
-                case GGML_TYPE_Q5_0:
-                case GGML_TYPE_Q5_1:
-                    break;
-                case GGML_TYPE_F8_E4M3:
-                    if (op->src[1]->ne[0] % 32 != 0 || op->src[2]->ne[0] % 32 != 0) {
-                        return false;
-                    }
-                    break;
-                case GGML_TYPE_BF16:
-                    if (!has_bfloat) {
-                        return false;
-                    }
-                    break;
-                default:
-                    return false;
-            }
-            return has_simdgroup_mm; // TODO: over-restricted for vec-kernels
+            return ggml_metal_op_flash_attn_ext_supported(op, &dev->props);
         case GGML_OP_LIGHTNING_INDEXER:
             if (op->src[0]->ne[0] != OP_LIGHTNING_INDEXER_DK) {
                 return false;
