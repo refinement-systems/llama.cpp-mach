@@ -157,6 +157,16 @@ static inline float sum(float4 x) {
     return x[0] + x[1] + x[2] + x[3];
 }
 
+// IEEE-754 binary16 -INF bit pattern (0xfc00) and fast-math-safe exclusion predicate.
+// Distinguishes explicit -INF / padding from the finite minimum half (-65504.0h = 0xfbff).
+static inline half fa_mask_excluded_half() {
+    return as_type<half>((ushort) 0xfc00);
+}
+
+static inline bool fa_mask_is_excluded(half m) {
+    return (as_type<ushort>(m) & 0x7c00) == 0x7c00;
+}
+
 enum ggml_sort_order {
     GGML_SORT_ORDER_ASC,
     GGML_SORT_ORDER_DESC,

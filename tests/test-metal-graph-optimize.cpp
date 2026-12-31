@@ -295,12 +295,12 @@ static bool check_flash_attn_support() {
     };
 
     // D1 missing kernel vs neighbor, D2 F8 smem > 32768 vs 32768 neighbor,
-    // D3 nq=65535 vs 65536, odd packed mask stride vs 1-column partial pad, orphan index,
+    // D3 nq=65535 vs 65536, legal odd packed mask (safe scalar fallback), orphan index,
     // quantized kv_rows whitelist (Q4_K/Q6_K declined vs Q8_0 supported).
     bool ok = !supports(320, 320, 24, 64) && supports(320, 256, 24, 64) &&
               !supports(576, 512, 24, 64, GGML_TYPE_F8_E4M3) &&
                supports(512, 512, 24, 64, GGML_TYPE_F8_E4M3) &&
-              !supports(128, 128, 24, 65) && supports(32, 32, 65535, 1) &&
+               supports(128, 128, 24, 65) && supports(32, 32, 65535, 1) &&
               !supports(32, 32, 65536, 1) &&
               !supports(128, 128, 24, 64, GGML_TYPE_F16, true) &&
               !supports(256, 256, 24, 64, GGML_TYPE_Q4_K, false, true) &&
@@ -331,7 +331,6 @@ static bool check_flash_attn_support() {
         ok = ok && !ggml_metal_op_flash_attn_ext_supported(ggml_flash_attn_ext(ctx, sq, k_small, v_small, nullptr, 1.0f, 0.0f, 0.0f), &props) &&
                     ggml_metal_op_flash_attn_ext_supported(ggml_flash_attn_ext(ctx, sq, sk, sv, nullptr, 1.0f, 0.0f, 0.0f), &props);
     }
-
     // Check V-prefix storage reuse: true prefix reuses K, suffix and stride views allocate separate V.
     auto * pq = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 192, 24, 1, 1);
     auto * pk = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 192, 64, 1, 1);
